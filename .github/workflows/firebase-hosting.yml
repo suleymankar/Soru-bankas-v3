@@ -30,18 +30,42 @@ jobs:
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: |
-          if [ -z "$FIREBASE_SERVICE_ACCOUNT" ]; then
-            echo "Hata: GitHub Secrets altinda FIREBASE_SERVICE_ACCOUNT tanimli degil." >&2
+          set -euo pipefail
+          if [ -z "${FIREBASE_SERVICE_ACCOUNT:-}" ]; then
+            echo "::error::GitHub Secrets altinda FIREBASE_SERVICE_ACCOUNT tanimli degil. Settings -> Secrets and variables -> Actions bolumunden Firebase Service Account JSON anahtarini ekleyin."
             exit 1
           fi
+
           SA_FILE="$RUNNER_TEMP/firebase-sa.json"
-          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$SA_FILE"
-          chmod 600 "$SA_FILE"
-          node -e "JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'))" "$SA_FILE" || {
-            echo "Hata: FIREBASE_SERVICE_ACCOUNT icerigi gecerli bir JSON degil." >&2
-            exit 1
-          }
-          GOOGLE_APPLICATION_CREDENTIALS="$SA_FILE" npx --yes firebase-tools deploy --only hosting --project ai-studio-applet-webapp-4d43f --non-interactive
+          node -e '
+            const fs = require("fs");
+            const outPath = process.argv[1];
+            let raw = (process.env.FIREBASE_SERVICE_ACCOUNT || "").replace(/^\uFEFF/, "").trim();
+            let parsed = null;
+            try {
+              parsed = JSON.parse(raw);
+            } catch {
+              try {
+                const decoded = Buffer.from(raw, "base64").toString("utf8").replace(/^\uFEFF/, "").trim();
+                parsed = JSON.parse(decoded);
+              } catch {
+                console.error("::error::FIREBASE_SERVICE_ACCOUNT gecerli bir JSON (veya Base64 JSON) degil.");
+                process.exit(1);
+              }
+            }
+            if (!parsed || typeof parsed !== "object" || !parsed.client_email || !parsed.private_key) {
+              console.error("::error::FIREBASE_SERVICE_ACCOUNT eksik: client_email veya private_key bulunamadi.");
+              process.exit(1);
+            }
+            const targetProject = "ai-studio-applet-webapp-4d43f";
+            if (parsed.project_id && parsed.project_id !== targetProject) {
+              console.error(`::warning::Service Account project_id (${parsed.project_id}) hedef proje (${targetProject}) ile farkli.`);
+            }
+            fs.writeFileSync(outPath, JSON.stringify(parsed), { mode: 0o600 });
+          ' "$SA_FILE"
+
+          export GOOGLE_APPLICATION_CREDENTIALS="$SA_FILE"
+          npx --yes firebase-tools@latest deploy --only hosting --project ai-studio-applet-webapp-4d43f --non-interactive
 
       - name: Clean up credentials
         if: always()

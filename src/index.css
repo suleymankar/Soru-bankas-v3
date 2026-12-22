@@ -1,0 +1,263 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+/* ==========================================================================
+   AKADEMİKPUSULA — ANLAMSAL TASARIM BELİRTEÇLERİ (SEMANTIC CSS TOKENS)
+   4 Renk Paleti: AMOLED Koyu (Varsayılan), Kağıt Gündüz, Sepya, Yüksek Kontrast
+   ========================================================================== */
+
+:root,
+[data-theme="amoled"] {
+  color-scheme: dark;
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-body: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --bg-primary: #06080c;
+  --bg-card: #0e131b;
+  --bg-elevated: #161e2a;
+  --bg-input: #0a0e14;
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #9fb0c4;
+  --text-muted: #76889e;
+
+  --accent-primary: #38bdf8;
+  --accent-hover: #0ea5e9;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --accent-contrast: #041019;
+
+  --border-subtle: #1f2a3a;
+  --border-strong: #32435a;
+
+  --status-success-bg: rgba(16, 185, 129, 0.14);
+  --status-success-text: #34d399;
+  --status-success-border: rgba(52, 211, 153, 0.35);
+
+  --status-error-bg: rgba(244, 63, 94, 0.14);
+  --status-error-text: #fb7185;
+  --status-error-border: rgba(251, 113, 133, 0.38);
+
+  --status-warn-bg: rgba(245, 158, 11, 0.14);
+  --status-warn-text: #fbbf24;
+  --status-warn-border: rgba(251, 191, 36, 0.38);
+
+  --chart-axis: #94a3b8;
+  --chart-curve-1: #38bdf8;
+  --chart-curve-2: #fbbf24;
+  --chart-guide: #475569;
+
+  --focus-ring: #38bdf8;
+  --overlay-backdrop: rgba(2, 6, 14, 0.78);
+}
+
+[data-theme="paper"] {
+  color-scheme: light;
+  --bg-primary: #f6f7f9;
+  --bg-card: #ffffff;
+  --bg-elevated: #eef1f5;
+  --bg-input: #ffffff;
+
+  --text-primary: #111827;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  --accent-primary: #0369a1;
+  --accent-hover: #075985;
+  --accent-soft: rgba(3, 105, 161, 0.10);
+  --accent-contrast: #ffffff;
+
+  --border-subtle: #dbe2ea;
+  --border-strong: #b6c2d1;
+
+  --status-success-bg: #ecfdf5;
+  --status-success-text: #047857;
+  --status-success-border: #a7f3d0;
+
+  --status-error-bg: #fff1f2;
+  --status-error-text: #be123c;
+  --status-error-border: #fecdd3;
+
+  --status-warn-bg: #fffbeb;
+  --status-warn-text: #b45309;
+  --status-warn-border: #fde68a;
+
+  --chart-axis: #334155;
+  --chart-curve-1: #0369a1;
+  --chart-curve-2: #b45309;
+  --chart-guide: #94a3b8;
+
+  --focus-ring: #0369a1;
+  --overlay-backdrop: rgba(15, 23, 42, 0.56);
+}
+
+[data-theme="sepia"] {
+  color-scheme: light;
+  --bg-primary: #f4ecd8;
+  --bg-card: #fbf6e8;
+  --bg-elevated: #ece0c4;
+  --bg-input: #fdf9ef;
+
+  --text-primary: #2d2419;
+  --text-secondary: #5c4b37;
+  --text-muted: #78664e;
+
+  --accent-primary: #8a4b16;
+  --accent-hover: #6e3a0f;
+  --accent-soft: rgba(138, 75, 22, 0.12);
+  --accent-contrast: #fdf9ef;
+
+  --border-subtle: #dccba9;
+  --border-strong: #bfa87e;
+
+  --status-success-bg: #e7f3e8;
+  --status-success-text: #1f5f34;
+  --status-success-border: #b3d6b8;
+
+  --status-error-bg: #f9e6e2;
+  --status-error-text: #99261b;
+  --status-error-border: #e5b7ae;
+
+  --status-warn-bg: #f9eed2;
+  --status-warn-text: #854d0e;
+  --status-warn-border: #e2c67c;
+
+  --chart-axis: #4a3b28;
+  --chart-curve-1: #8a4b16;
+  --chart-curve-2: #25634b;
+  --chart-guide: #9e8a6c;
+
+  --focus-ring: #8a4b16;
+  --overlay-backdrop: rgba(34, 24, 14, 0.62);
+}
+
+[data-theme="high-contrast"] {
+  color-scheme: dark;
+  --bg-primary: #000000;
+  --bg-card: #0a0a0a;
+  --bg-elevated: #171717;
+  --bg-input: #000000;
+
+  --text-primary: #ffffff;
+  --text-secondary: #e5e5e5;
+  --text-muted: #bdbdbd;
+
+  --accent-primary: #ffdd00;
+  --accent-hover: #facc15;
+  --accent-soft: rgba(255, 221, 0, 0.18);
+  --accent-contrast: #000000;
+
+  --border-subtle: #666666;
+  --border-strong: #ffffff;
+
+  --status-success-bg: #052e16;
+  --status-success-text: #6ee7b7;
+  --status-success-border: #34d399;
+
+  --status-error-bg: #450a0a;
+  --status-error-text: #fda4af;
+  --status-error-border: #fb7185;
+
+  --status-warn-bg: #422006;
+  --status-warn-text: #fde047;
+  --status-warn-border: #facc15;
+
+  --chart-axis: #ffffff;
+  --chart-curve-1: #ffdd00;
+  --chart-curve-2: #38bdf8;
+  --chart-guide: #a3a3a3;
+
+  --focus-ring: #ffdd00;
+  --overlay-backdrop: rgba(0, 0, 0, 0.86);
+}
+
+/* ==========================================================================
+   TEMEL KURALLAR, TİPOGRAFİ VE ERİŞİLEBİLİRLİK
+   ========================================================================== */
+
+html,
+body {
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+}
+
+h1, h2, h3, h4, .font-display {
+  font-family: var(--font-display);
+  text-wrap: balance;
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Odak halkası koruması */
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* KaTeX tema rengi mirası */
+.katex,
+.katex-display {
+  color: currentColor;
+}
+
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.35rem 0;
+  margin: 0.4rem 0;
+}
+
+/* SVG tema uyumu */
+.ap-svg-canvas svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  color: var(--text-primary);
+}
+
+/* Mobil güvenli alan boşlukları (Capacitor / iOS / Android) */
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Hareket azaltma tercihi uyumu */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* İnce özel kaydırma çubuğu */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg-primary);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 4px;
+}

@@ -1,0 +1,385 @@
+{
+  "entities": {
+    "AdminRoleRecord": {
+      "title": "Admin Role Record",
+      "description": "Trusted admin role assignment record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "grantedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "email", "grantedBy", "createdAt"]
+    },
+    "ModeratorRoleRecord": {
+      "title": "Moderator Role Record",
+      "description": "Trusted moderator role assignment record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "grantedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "email", "grantedBy", "createdAt"]
+    },
+    "PlatformConfig": {
+      "title": "Platform Config",
+      "description": "Admin-managed pool mixing policy, feature flags, banned words, and adaptive shell overrides.",
+      "type": "object",
+      "properties": {
+        "configId": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$" },
+        "schemaVersion": { "type": "integer" },
+        "experienceMode": { "type": "string", "enum": ["adult_academic", "high_school", "primary"] },
+        "poolPolicy": { "type": "object" },
+        "featureFlags": { "type": "object" },
+        "bannedWords": { "type": "array", "items": { "type": "string", "maxLength": 64 } },
+        "customThemeTokens": { "type": "object" },
+        "customToneDictionary": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "configId",
+        "schemaVersion",
+        "experienceMode",
+        "poolPolicy",
+        "featureFlags",
+        "bannedWords",
+        "updatedAt"
+      ]
+    },
+    "CatalogSnapshot": {
+      "title": "Catalog Snapshot",
+      "description": "Admin-managed exam, subject, topic hierarchy and study summaries.",
+      "type": "object",
+      "properties": {
+        "catalogId": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$" },
+        "schemaVersion": { "type": "integer" },
+        "exams": { "type": "array", "items": { "type": "object" } },
+        "subjects": { "type": "array", "items": { "type": "object" } },
+        "topics": { "type": "array", "items": { "type": "object" } },
+        "subtopics": { "type": "array", "items": { "type": "object" } },
+        "summaries": { "type": "object" },
+        "lastBatchId": { "type": "string", "maxLength": 80 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["catalogId", "schemaVersion", "exams", "subjects", "topics", "summaries", "updatedAt"]
+    },
+    "Question": {
+      "title": "Question",
+      "description": "Individual exam question document with stem, 5 options, solution, and metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9-]+-[0-9]{4,}$", "maxLength": 64 },
+        "subjectId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "topicId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "subtopicId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "examTags": { "type": "array", "items": { "type": "string", "maxLength": 40 } },
+        "questionType": { "type": "string", "enum": ["multiple_choice"] },
+        "status": { "type": "string", "enum": ["active", "flagged", "retired"] },
+        "stem": { "type": "string", "minLength": 5, "maxLength": 4000 },
+        "svgChart": { "type": "string", "maxLength": 20000 },
+        "options": { "type": "object" },
+        "correctOption": { "type": "string", "enum": ["A", "B", "C", "D", "E"] },
+        "hint": { "type": "string", "maxLength": 1500 },
+        "solution": { "type": "string", "maxLength": 5000 },
+        "distractorAnalysis": { "type": "object" },
+        "initialDifficulty": { "type": "string", "enum": ["easy", "medium", "hard"] },
+        "cognitiveLevel": { "type": "string", "enum": ["knowledge", "comprehension", "application", "analysis"] },
+        "batchId": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "subjectId",
+        "topicId",
+        "examTags",
+        "questionType",
+        "status",
+        "stem",
+        "options",
+        "correctOption",
+        "hint",
+        "solution",
+        "distractorAnalysis",
+        "initialDifficulty",
+        "cognitiveLevel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserAccount": {
+      "title": "User Account",
+      "description": "Private user account profile, preferences, and gamification state (PII isolated).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "role": { "type": "string", "enum": ["student", "moderator", "admin"] },
+        "tier": { "type": "string", "enum": ["free", "premium"] },
+        "status": { "type": "string", "enum": ["active", "restricted"] },
+        "forceRename": { "type": "boolean" },
+        "forceRenameReason": { "type": "string", "maxLength": 240 },
+        "selectedPalette": { "type": "string", "enum": ["amoled", "paper", "sepia", "high-contrast"] },
+        "experienceMode": { "type": "string", "enum": ["adult_academic", "high_school", "primary"] },
+        "studyPrefs": { "type": "object" },
+        "gamification": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "email",
+        "username",
+        "role",
+        "tier",
+        "status",
+        "forceRename",
+        "selectedPalette",
+        "experienceMode",
+        "studyPrefs",
+        "gamification",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "QuestionProgress": {
+      "title": "Question Progress",
+      "description": "Per-user, per-question isolated progress record supporting lossless field-level merge.",
+      "type": "object",
+      "properties": {
+        "questionId": { "type": "string", "pattern": "^[a-z0-9]+-[0-9]{4,}$", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["unseen", "correct", "wrong"] },
+        "attempts": { "type": "integer" },
+        "correctCount": { "type": "integer" },
+        "wrongCount": { "type": "integer" },
+        "markedForReview": { "type": "boolean" },
+        "totalTimeSeconds": { "type": "integer" },
+        "lastSolvedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "questionId",
+        "status",
+        "attempts",
+        "correctCount",
+        "wrongCount",
+        "markedForReview",
+        "totalTimeSeconds",
+        "lastSolvedAt",
+        "updatedAt"
+      ]
+    },
+    "TopicProgress": {
+      "title": "Topic Progress",
+      "description": "Per-user topic summary completion, paragraph-level study marks, and study notes.",
+      "type": "object",
+      "properties": {
+        "topicId": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$" },
+        "summaryRead": { "type": "boolean" },
+        "summaryReadCount": { "type": "integer" },
+        "lastStudiedAt": { "type": "string", "format": "date-time" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "itemMarks": {
+          "type": "object",
+          "description": "Per-paragraph study status map (understood, reread, problematic), max 100 entries."
+        },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["topicId", "summaryRead", "summaryReadCount", "lastStudiedAt", "updatedAt"]
+    },
+    "DailyActivity": {
+      "title": "Daily Activity",
+      "description": "Per-user daily study volume and accuracy summary keyed by YYYY-MM-DD.",
+      "type": "object",
+      "properties": {
+        "dateKey": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "solvedCount": { "type": "integer" },
+        "correctCount": { "type": "integer" },
+        "wrongCount": { "type": "integer" },
+        "timeSpentSeconds": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["dateKey", "solvedCount", "correctCount", "wrongCount", "timeSpentSeconds", "updatedAt"]
+    },
+    "QuestionTelemetry": {
+      "title": "Question Telemetry",
+      "description": "Aggregated question performance telemetry for dynamic difficulty calibration.",
+      "type": "object",
+      "properties": {
+        "questionId": { "type": "string", "pattern": "^[a-z0-9]+-[0-9]{4,}$", "maxLength": 64 },
+        "totalAttempts": { "type": "integer" },
+        "correctCount": { "type": "integer" },
+        "wrongCount": { "type": "integer" },
+        "optionDistribution": { "type": "object" },
+        "hintUsedCount": { "type": "integer" },
+        "avgTimeSeconds": { "type": "integer" },
+        "calculatedDifficulty": { "type": "string", "enum": ["unrated", "easy", "medium", "hard"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "questionId",
+        "totalAttempts",
+        "correctCount",
+        "wrongCount",
+        "optionDistribution",
+        "hintUsedCount",
+        "avgTimeSeconds",
+        "calculatedDifficulty",
+        "updatedAt"
+      ]
+    },
+    "QuestionFeedback": {
+      "title": "Question Feedback",
+      "description": "User-submitted content error or quality report for a question.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{3,64}$" },
+        "questionId": { "type": "string", "pattern": "^[a-z0-9]+-[0-9]{4,}$", "maxLength": 64 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "reason": { "type": "string", "enum": ["wrong_question", "insufficient_solution", "high_quality"] },
+        "note": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["open", "reviewed", "resolved"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "questionId", "userId", "username", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "LeaderboardEntry": {
+      "title": "Leaderboard Entry",
+      "description": "Public-safe exam ranking entry with zero PII.",
+      "type": "object",
+      "properties": {
+        "entryId": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{3,160}$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "examId": { "type": "string", "pattern": "^[a-z0-9-]{2,40}$" },
+        "weeklyScore": { "type": "integer" },
+        "overallScore": { "type": "integer" },
+        "solvedCount": { "type": "integer" },
+        "accuracyPercent": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "entryId",
+        "userId",
+        "username",
+        "examId",
+        "weeklyScore",
+        "overallScore",
+        "solvedCount",
+        "accuracyPercent",
+        "updatedAt"
+      ]
+    },
+    "SupportTicket": {
+      "title": "Support Ticket",
+      "description": "User support ticket thread visible only to ticket owner, moderators, and admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{3,64}$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 32 },
+        "category": { "type": "string", "enum": ["content_error", "technical_bug", "account_tier", "suggestion"] },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "status": { "type": "string", "enum": ["open", "in_review", "answered", "resolved", "escalated"] },
+        "escalatedToAdmin": { "type": "boolean" },
+        "metadata": { "type": "object" },
+        "messages": { "type": "array", "items": { "type": "object" } },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "username",
+        "category",
+        "subject",
+        "status",
+        "escalatedToAdmin",
+        "metadata",
+        "messages",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "Audit Log",
+      "description": "Append-only immutable audit trail for moderator and admin actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{3,64}$" },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorRole": { "type": "string", "enum": ["moderator", "admin"] },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "target": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorUid", "actorRole", "actorName", "action", "target", "details", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRoleRecord" },
+      "description": "Trusted admin role registry. Admin-managed; users may only inspect their own doc."
+    },
+    "/moderators/{userId}": {
+      "schema": { "$ref": "#/entities/ModeratorRoleRecord" },
+      "description": "Trusted moderator role registry. Admin-managed; users may only inspect their own doc."
+    },
+    "/platformConfig/{configId}": {
+      "schema": { "$ref": "#/entities/PlatformConfig" },
+      "description": "Global platform policies, feature flags, and banned word dictionary."
+    },
+    "/catalog/{catalogId}": {
+      "schema": { "$ref": "#/entities/CatalogSnapshot" },
+      "description": "Exam, subject, topic structure and topic study summaries."
+    },
+    "/questions/{questionId}": {
+      "schema": { "$ref": "#/entities/Question" },
+      "description": "Question bank documents; students may read only active questions."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Private user account profile and preferences (strictly PII-isolated)."
+    },
+    "/users/{userId}/questionProgress/{questionId}": {
+      "schema": { "$ref": "#/entities/QuestionProgress" },
+      "description": "Owner-isolated per-question progress records."
+    },
+    "/users/{userId}/topicProgress/{topicId}": {
+      "schema": { "$ref": "#/entities/TopicProgress" },
+      "description": "Owner-isolated per-topic summary study progress."
+    },
+    "/users/{userId}/dailyActivity/{dateKey}": {
+      "schema": { "$ref": "#/entities/DailyActivity" },
+      "description": "Owner-isolated daily solved count and accuracy log."
+    },
+    "/telemetry/{questionId}": {
+      "schema": { "$ref": "#/entities/QuestionTelemetry" },
+      "description": "Aggregated per-question telemetry for dynamic calibration."
+    },
+    "/feedbacks/{feedbackId}": {
+      "schema": { "$ref": "#/entities/QuestionFeedback" },
+      "description": "Student content error and quality feedback reports."
+    },
+    "/leaderboard/{entryId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Public-safe exam rankings without email or private data."
+    },
+    "/supportTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportTicket" },
+      "description": "Private support threads accessible only to owner, moderators, and admins."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable append-only audit log for moderator and admin actions."
+    }
+  }
+}

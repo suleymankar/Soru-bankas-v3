@@ -22,7 +22,11 @@ import {
   type Query,
   type QueryDocumentSnapshot,
 } from 'firebase/firestore';
-import { mergeProgressStores } from '../core/migrations';
+import {
+  isLegacyDuplicateUnit1Title,
+  mergeProgressStores,
+  pruneEmptyDuplicateLegacyTopics,
+} from '../core/migrations';
 import { sanitizeNoteItemMarks } from '../core/noteHelpers';
 import { calculateDynamicDifficulty } from '../core/poolEngine';
 import {
@@ -36,12 +40,29 @@ import {
 
 const QUESTION_ID_REGEX = /^[a-z0-9-]+-[0-9]{4,}$/;
 const CLOUD_SYNC_META_KEY = 'ap_cloud_sync_meta_v1';
+const LEGACY_UNIT1_CLEANUP_KEY = 'ap_cleanup_legacy_u1_v1';
 const QUOTA_COOLDOWN_SESSION_KEY = 'ap_firestore_quota_cooldown_until_v1';
 const QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
 const PUBLIC_SYNC_TTL_MS = 5 * 60 * 1000;
 const USER_HYDRATION_TTL_MS = 5 * 60 * 1000;
 const QUESTIONS_FORCE_REFRESH_TTL_MS = 30 * 60 * 1000;
 const ADMIN_ANALYTICS_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function hasCompletedLegacyUnit1Cleanup(): boolean {
+  try {
+    return window.localStorage.getItem(LEGACY_UNIT1_CLEANUP_KEY) === 'done';
+  } catch {
+    return false;
+  }
+}
+
+function markLegacyUnit1CleanupDone(): void {
+  try {
+    window.localStorage.setItem(LEGACY_UNIT1_CLEANUP_KEY, 'done');
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface CloudSyncMeta {
   catalogUpdatedAt?: string;
@@ -894,9 +915,11 @@ export async function hydratePublicContentFromFirebase(params: {
     writeSyncMeta({ publicSyncedAt: Date.now() });
   }
 
+  const cleanedPublic = pruneEmptyDuplicateLegacyTopics(nextContent).content;
+
   return {
     hasCloudData,
-    content: nextContent,
+    content: cleanedPublic,
     preferences: nextPrefs,
     bannedWords,
   };
@@ -997,10 +1020,14 @@ export async function hydrateFromFirebase(params: {
   const scopeMatches =
     !isModOrAdmin || syncMeta.questionsScope === 'all';
 
+  const needsAdminLegacyUnit1Cleanup =
+    cloudRole === 'admin' && !hasCompletedLegacyUnit1Cleanup();
+
   // Same-device rapid reload fast-path: if hydrated < 5 min ago and no pending local queue, reuse cache (0 reads)
   if (
     !forceRefreshToken &&
     !hasPendingLocalSync &&
+    !needsAdminLegacyUnit1Cleanup &&
     scopeMatches &&
     lastUserSyncAt > 0 &&
     Date.now() - lastUserSyncAt < USER_HYDRATION_TTL_MS &&
@@ -1231,8 +1258,14 @@ export async function hydrateFromFirebase(params: {
           });
 
           // Also merge any local topics/subtopics added on this device that aren't in cloud yet
+          // (never resurrect empty duplicate legacy Unit 1)
           const cloudTopicIds = new Set(nextContent.topics.map((t) => t.id));
-          const unsyncedLocalTopics = localContent.topics.filter((t) => !cloudTopicIds.has(t.id));
+          const usedLocalTopicIds = new Set(localContent.questions.map((q) => q.topicId));
+          const unsyncedLocalTopics = localContent.topics.filter(
+            (t) =>
+              !cloudTopicIds.has(t.id) &&
+              !(isLegacyDuplicateUnit1Title(t.title) && !usedLocalTopicIds.has(t.id)),
+          );
           const cloudSubtopicIds = new Set((nextContent.subtopics ?? []).map((st) => st.id));
           const unsyncedLocalSubtopics = (localContent.subtopics ?? []).filter(
             (st) => !cloudSubtopicIds.has(st.id),
@@ -1279,6 +1312,29 @@ export async function hydrateFromFirebase(params: {
     } catch (err) {
       recordSyncError('questions', err);
     }
+  }
+
+  // Mükerrer boş eski "Ünite 1: Temel İktisadi Kavramlar ve Üretim Olanakları" başlığını temizle ve yönetici ise buluta yaz
+  const prunedCatalog = pruneEmptyDuplicateLegacyTopics(nextContent);
+  if (prunedCatalog.removedTopicIds.length > 0) {
+    nextContent = {
+      ...prunedCatalog.content,
+      updatedAt: new Date().toISOString(),
+    };
+    if (cloudRole === 'admin' && !quotaExceeded) {
+      try {
+        await pushAdminCatalog(nextContent);
+        writeSyncMeta({
+          catalogUpdatedAt: nextContent.updatedAt,
+          catalogLastBatchId: nextContent.lastBatchId ?? syncMeta.catalogLastBatchId,
+        });
+        markLegacyUnit1CleanupDone();
+      } catch (err) {
+        recordSyncError('catalog/primary-cleanup', err);
+      }
+    }
+  } else if (cloudRole === 'admin' && !quotaExceeded) {
+    markLegacyUnit1CleanupDone();
   }
 
   // 4. Load User Isolated Progress subcollections & perform Lossless Field-Level Merge
@@ -2698,5 +2754,55 @@ export async function updateCloudUserPermissions(
     }
   }
 }
+
+/**
+ * Admin Stüdyosu'ndan JSON ile içe aktarılan soru istatistiklerini Firestore `telemetry/{questionId}`
+ * koleksiyonuna 400'lük toplu paketler hâlinde yazar ve canlı analitik önbelleğini yeniler.
+ */
+export async function pushAdminTelemetryBulk(
+  records: QuestionTelemetryRecord[],
+): Promise<{ uploadedCount: number; skippedInvalidCount: number }> {
+  if (isFirestoreQuotaCooldownActive()) {
+    throw new Error('Firestore günlük ücretsiz kotası dolu; istatistikler yalnızca bu cihazda kaydedildi.');
+  }
+
+  const validRecords: QuestionTelemetryRecord[] = [];
+  let skippedInvalidCount = 0;
+
+  for (const rec of records) {
+    if (!rec?.questionId || !QUESTION_ID_REGEX.test(rec.questionId)) {
+      skippedInvalidCount++;
+      continue;
+    }
+    validRecords.push(rec);
+  }
+
+  if (validRecords.length === 0) {
+    return { uploadedCount: 0, skippedInvalidCount };
+  }
+
+  const CHUNK_SIZE = 400;
+  let uploadedCount = 0;
+
+  try {
+    for (let i = 0; i < validRecords.length; i += CHUNK_SIZE) {
+      const slice = validRecords.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const rec of slice) {
+        batch.set(doc(db, 'telemetry', rec.questionId), normalizeTelemetryPayload(rec));
+      }
+      await batch.commit();
+      uploadedCount += slice.length;
+    }
+    cachedAdminAnalytics = null;
+    return { uploadedCount, skippedInvalidCount };
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      markFirestoreQuotaExhausted();
+    }
+    handleFirestoreError(err, OperationType.WRITE, 'telemetry');
+  }
+}
+
 
 

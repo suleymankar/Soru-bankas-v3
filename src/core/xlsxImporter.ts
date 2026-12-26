@@ -9,9 +9,7 @@ import type {
   QuestionStatus,
 } from '../types';
 import {
-  BatchCandidateItem,
-  evaluateDuplicateGuard,
-  generateNextQuestionId,
+  DuplicateGuardIndex,
   normalizeTurkishText,
 } from './duplicateGuard';
 import {
@@ -339,7 +337,7 @@ function matrixToNormalizedRows(matrix: unknown[][]): Record<string, string>[] {
 
 /* ---------------- DOĞRULAMA + DUPLICATEGUARD + UPSERT BORU HATTI ---------------- */
 
-export function validateImportRows(params: {
+export interface ImportValidationParams {
   rawRows: Record<string, string>[];
   content: ContentStore;
   upsertMode: boolean;
@@ -347,9 +345,66 @@ export function validateImportRows(params: {
   lockedTopicId?: string;
   lockedSubtopicId?: string;
   requireSubtopic?: boolean;
-}): ImportValidatedRow[] {
+}
+
+export interface ImportValidationProgress {
+  phase: 'parsing' | 'indexing' | 'validating';
+  phaseLabel: string;
+  processed: number;
+  total: number;
+  percent: number;
+  validSoFar: number;
+  warningSoFar: number;
+  errorSoFar: number;
+  duplicateSoFar: number;
+}
+
+class FastQuestionIdAllocator {
+  private existingIds = new Set<string>();
+  private maxSeqByPrefix = new Map<string, number>();
+
+  constructor(existingQuestions: Question[]) {
+    for (let i = 0; i < existingQuestions.length; i++) {
+      this.registerId(existingQuestions[i].id);
+    }
+  }
+
+  registerId(id: string): void {
+    if (!id) return;
+    this.existingIds.add(id);
+    const dashIdx = id.lastIndexOf('-');
+    if (dashIdx > 0) {
+      const prefix = id.slice(0, dashIdx + 1);
+      const tail = id.slice(dashIdx + 1);
+      if (/^\d+$/.test(tail)) {
+        const num = parseInt(tail, 10);
+        const prevMax = this.maxSeqByPrefix.get(prefix) ?? 0;
+        if (num > prevMax) {
+          this.maxSeqByPrefix.set(prefix, num);
+        }
+      }
+    }
+  }
+
+  allocate(subjectId: string, reservedIds: Set<string>): string {
+    const cleanSubject = normalizeTurkishText(subjectId).replace(/\s+/g, '-') || 'genel';
+    const prefix = `${cleanSubject}-`;
+    let nextNum = (this.maxSeqByPrefix.get(prefix) ?? 0) + 1;
+    let candidate = `${prefix}${String(nextNum).padStart(4, '0')}`;
+
+    while (this.existingIds.has(candidate) || reservedIds.has(candidate)) {
+      nextNum++;
+      candidate = `${prefix}${String(nextNum).padStart(4, '0')}`;
+    }
+
+    this.maxSeqByPrefix.set(prefix, nextNum);
+    this.existingIds.add(candidate);
+    return candidate;
+  }
+}
+
+function createValidationRunner(params: ImportValidationParams) {
   const {
-    rawRows,
     content,
     upsertMode,
     defaultSubjectId = 'mikro',
@@ -368,12 +423,20 @@ export function validateImportRows(params: {
   const subtopicsById = new Map(allSubtopics.map((st) => [st.id, st]));
   const subtopicsByLowerId = new Map(allSubtopics.map((st) => [st.id.toLowerCase(), st]));
   const canonicalSubtopicCountByTopic = new Map<string, number>();
+  const subtopicsByNormalizedTitle = new Map<string, typeof allSubtopics>();
   for (const st of allSubtopics) {
     if (!isOtherTopicId(st.topicId) && !isOtherSubtopicId(st.id)) {
       canonicalSubtopicCountByTopic.set(
         st.topicId,
         (canonicalSubtopicCountByTopic.get(st.topicId) ?? 0) + 1,
       );
+    }
+    const normTitle = normalizeTurkishText(st.title);
+    const bucket = subtopicsByNormalizedTitle.get(normTitle);
+    if (bucket) {
+      bucket.push(st);
+    } else {
+      subtopicsByNormalizedTitle.set(normTitle, [st]);
     }
   }
 
@@ -394,7 +457,6 @@ export function validateImportRows(params: {
       topicsByLowerId.get(trimmed.toLowerCase()) ??
       topicsByTitle.get(normalizeTurkishText(trimmed));
     if (direct) return direct;
-    // Match numeric unit number: "1", "14", "Ünite 3", "unite 3"
     const unitNumMatch = normalizeTurkishText(trimmed).match(/^(?:unite\s*)?(\d{1,3})$/);
     if (unitNumMatch) {
       return topicsByOrder.get(unitNumMatch[1]);
@@ -407,7 +469,6 @@ export function validateImportRows(params: {
     if (!trimmed) return undefined;
     const byId = subtopicsById.get(trimmed) ?? subtopicsByLowerId.get(trimmed.toLowerCase());
     if (byId) return byId;
-    // Match curriculum Konu Kodu: "1.1", "3.5", "14.7", "Konu 3.5"
     const codeMatch = normalizeTurkishText(trimmed).match(/^(?:konu\s*)?(\d{1,2}\.\d{1,2})$/);
     if (codeMatch) {
       const byCode = subtopicsByCode.get(codeMatch[1]);
@@ -417,12 +478,13 @@ export function validateImportRows(params: {
       if (byCode) return byCode;
     }
     const norm = normalizeTurkishText(trimmed);
-    const matches = allSubtopics.filter(
-      (st) =>
-        normalizeTurkishText(st.title) === norm &&
-        (!preferredTopicId || st.topicId === preferredTopicId),
-    );
-    return matches.length === 1 ? matches[0] : undefined;
+    const candidates = subtopicsByNormalizedTitle.get(norm);
+    if (!candidates || candidates.length === 0) return undefined;
+    if (!preferredTopicId) {
+      return candidates.length === 1 ? candidates[0] : undefined;
+    }
+    const filtered = candidates.filter((st) => st.topicId === preferredTopicId);
+    return filtered.length === 1 ? filtered[0] : undefined;
   };
 
   const lockedSubObj = lockedSubtopicId ? subtopicsById.get(lockedSubtopicId) : undefined;
@@ -434,11 +496,11 @@ export function validateImportRows(params: {
 
   const seenRawIdsInFile = new Set<string>();
   const reservedIds = new Set<string>();
-  const acceptedBatchItems: BatchCandidateItem[] = [];
+  const duplicateIndex = new DuplicateGuardIndex();
+  const idAllocator = new FastQuestionIdAllocator(content.questions);
+  const now = new Date().toISOString();
 
-  const validated: ImportValidatedRow[] = [];
-
-  rawRows.forEach((rawRow, index) => {
+  const validateOneRow = (rawRow: Record<string, string>, index: number): ImportValidatedRow => {
     const rowNumber = index + 2; // Excel'de 1. satır başlık
     const errors: string[] = [];
     const warnings: string[] = [];
@@ -549,7 +611,7 @@ export function validateImportRows(params: {
       const severity =
         errors.length > 0 ? 'error' : warnings.length > 0 ? 'warning' : 'valid';
 
-      validated.push({
+      return {
         rowNumber,
         rawId,
         assignedId: rawId,
@@ -574,11 +636,10 @@ export function validateImportRows(params: {
             ? undefined
             : resolvedSubtopicId || existingForRawId.subtopicId,
         },
-      });
-      return;
+      };
     }
 
-    // Müfredat Baskın Çözümleme: Hedef kilidi varsa doğrudan uygula; yoksa yalnızca mevcut müfredata göre eşle
+    // Müfredat Baskın Çözümleme
     const matchedTopicFromRaw = !lockedTopicObj ? findTopic(rawTopicId) : lockedTopicObj;
     const matchedSubtopicFromRaw = lockedSubObj
       ? lockedSubObj
@@ -586,7 +647,6 @@ export function validateImportRows(params: {
         ? findSubtopic(rawSubtopicId, matchedTopicFromRaw?.id)
         : undefined;
 
-    // Eğer rawTopicId boş bırakılmışsa ama subtopicId geçerli bir alt konuya eşlendiyse üniteyi ondan türet
     const effectiveMatchedTopic =
       matchedTopicFromRaw ??
       (rawTopicId === '' && matchedSubtopicFromRaw
@@ -674,7 +734,6 @@ export function validateImportRows(params: {
           );
         }
       } else {
-        // Dışarıdan yeni ID gelmişse format uyarısı verip güvenli otomatik ID üret
         const expectedPattern = new RegExp(`^${subjectId}-\\d{4,}$`);
         if (expectedPattern.test(rawId) && !reservedIds.has(rawId)) {
           assignedId = rawId;
@@ -686,7 +745,7 @@ export function validateImportRows(params: {
       }
     }
 
-    // 3. Müfredat Baskın Referans Bütünlüğü (Müfredata uymayanlar otomatik "Diğer" başlığına yönlendirilir)
+    // 3. Müfredat Baskın Referans Bütünlüğü
     let orphanTopic: { subjectId: string; topicId: string } | undefined;
     let orphanSubtopic: { topicId: string; subtopicId: string } | undefined;
     let resolvedTopicId: string | undefined;
@@ -733,7 +792,6 @@ export function validateImportRows(params: {
         );
       }
     } else {
-      // Dosyadaki kodlar sistemdeki müfredata karşı katı biçimde denetlenir
       if (!effectiveMatchedTopic) {
         orphanTopic = { subjectId, topicId: rawTopicId || 'belirsiz-unite' };
         routedToOther = true;
@@ -807,18 +865,14 @@ export function validateImportRows(params: {
       }
     }
 
-    // 6. DuplicateGuard 3 kademeli kontrol (Upsert modunda kendi ID'sini hariç tut)
+    // 6. DuplicateGuard 3 kademeli indeksli kontrol
     const duplicateInfo =
       stem !== ''
-        ? evaluateDuplicateGuard(
-            {
-              stem,
-              options,
-              ignoreQuestionId: mode === 'upsert' ? assignedId : undefined,
-            },
-            content.questions,
-            acceptedBatchItems,
-          )
+        ? duplicateIndex.evaluate({
+            stem,
+            options,
+            ignoreQuestionId: mode === 'upsert' ? assignedId : undefined,
+          })
         : { type: 'none' as const, similarity: 0 };
 
     if (duplicateInfo.type === 'retired_match') {
@@ -844,7 +898,7 @@ export function validateImportRows(params: {
       );
     }
 
-    // 7. Benzersiz ve hatasız insert satırına sıradaki güvenli ID'yi otomatik ata
+    // 7. Benzersiz ve hatasız insert satırına sıradaki güvenli ID'yi O(1) ata
     const isAutoSkipDuplicate =
       duplicateInfo.type === 'exact_content' ||
       duplicateInfo.type === 'exact_in_batch' ||
@@ -852,10 +906,12 @@ export function validateImportRows(params: {
 
     if (mode === 'insert' && errors.length === 0 && !isAutoSkipDuplicate) {
       if (!assignedId) {
-        assignedId = generateNextQuestionId(subjectId, content.questions, reservedIds);
+        assignedId = idAllocator.allocate(subjectId, reservedIds);
+      } else {
+        idAllocator.registerId(assignedId);
       }
       reservedIds.add(assignedId);
-      acceptedBatchItems.push({
+      duplicateIndex.addBatchItem({
         rowNumber,
         stem,
         options,
@@ -874,8 +930,7 @@ export function validateImportRows(params: {
       if (dVal) distractorAnalysis[k] = dVal;
     }
 
-    const now = new Date().toISOString();
-    validated.push({
+    return {
       rowNumber,
       rawId,
       assignedId,
@@ -919,10 +974,153 @@ export function validateImportRows(params: {
         createdAt: now,
         updatedAt: now,
       },
-    });
-  });
+    };
+  };
 
+  return { duplicateIndex, validateOneRow };
+}
+
+export function validateImportRows(params: ImportValidationParams): ImportValidatedRow[] {
+  const { duplicateIndex, validateOneRow } = createValidationRunner(params);
+  for (let i = 0; i < params.content.questions.length; i++) {
+    duplicateIndex.addExistingQuestion(params.content.questions[i]);
+  }
+  const validated: ImportValidatedRow[] = [];
+  for (let i = 0; i < params.rawRows.length; i++) {
+    validated.push(validateOneRow(params.rawRows[i], i));
+  }
   return validated;
+}
+
+function yieldToMainThread(): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, 0);
+  });
+}
+
+/**
+ * Tarayıcıyı dondurmadan parçalı (time-sliced) doğrulama yürütür.
+ * Her ~20 ms dilimde ana iş parçacığına nefes aldırır ve canlı ilerleme raporu gönderir.
+ */
+export async function validateImportRowsAsync(
+  params: ImportValidationParams & {
+    onProgress?: (progress: ImportValidationProgress) => void;
+    signal?: AbortSignal;
+  },
+): Promise<{ rows: ImportValidatedRow[]; aborted: boolean }> {
+  const { rawRows, content, onProgress, signal } = params;
+  const { duplicateIndex, validateOneRow } = createValidationRunner(params);
+
+  const existingTotal = content.questions.length;
+  const incomingTotal = rawRows.length;
+  const SLICE_BUDGET_MS = 20;
+
+  // Faz 1: Mevcut soru havuzunu indeksle (parçalı)
+  if (existingTotal > 0) {
+    onProgress?.({
+      phase: 'indexing',
+      phaseLabel: `Mevcut ${existingTotal} soru mükerrer kontrolü için indeksleniyor...`,
+      processed: 0,
+      total: existingTotal,
+      percent: 5,
+      validSoFar: 0,
+      warningSoFar: 0,
+      errorSoFar: 0,
+      duplicateSoFar: 0,
+    });
+    await yieldToMainThread();
+
+    let sliceStart = performance.now();
+    for (let i = 0; i < existingTotal; i++) {
+      if (signal?.aborted) {
+        return { rows: [], aborted: true };
+      }
+      duplicateIndex.addExistingQuestion(content.questions[i]);
+
+      if (i % 50 === 49 && performance.now() - sliceStart >= SLICE_BUDGET_MS) {
+        const idxPct = 5 + Math.round(((i + 1) / existingTotal) * 20); // %5 -> %25
+        onProgress?.({
+          phase: 'indexing',
+          phaseLabel: `Mevcut soru havuzu indeksleniyor (${i + 1} / ${existingTotal})...`,
+          processed: i + 1,
+          total: existingTotal,
+          percent: idxPct,
+          validSoFar: 0,
+          warningSoFar: 0,
+          errorSoFar: 0,
+          duplicateSoFar: 0,
+        });
+        await yieldToMainThread();
+        sliceStart = performance.now();
+      }
+    }
+  }
+
+  // Faz 2: Gelen satırları doğrula ve benzerlik kontrolü yap (parçalı)
+  const validated: ImportValidatedRow[] = [];
+  let validSoFar = 0;
+  let warningSoFar = 0;
+  let errorSoFar = 0;
+  let duplicateSoFar = 0;
+
+  onProgress?.({
+    phase: 'validating',
+    phaseLabel: `Sorular denetleniyor (0 / ${incomingTotal})...`,
+    processed: 0,
+    total: incomingTotal,
+    percent: 25,
+    validSoFar: 0,
+    warningSoFar: 0,
+    errorSoFar: 0,
+    duplicateSoFar: 0,
+  });
+  await yieldToMainThread();
+
+  let sliceStart = performance.now();
+  for (let i = 0; i < incomingTotal; i++) {
+    if (signal?.aborted) {
+      return { rows: [], aborted: true };
+    }
+    const row = validateOneRow(rawRows[i], i);
+    validated.push(row);
+
+    if (row.errors.length > 0) {
+      errorSoFar++;
+    } else if (row.warnings.length > 0) {
+      warningSoFar++;
+    } else {
+      validSoFar++;
+    }
+    if (row.duplicateInfo.type !== 'none') {
+      duplicateSoFar++;
+    }
+
+    const processed = i + 1;
+    if (
+      processed === incomingTotal ||
+      (processed % 10 === 0 && performance.now() - sliceStart >= SLICE_BUDGET_MS)
+    ) {
+      const pct =
+        incomingTotal === 0 ? 100 : 25 + Math.round((processed / incomingTotal) * 75);
+      onProgress?.({
+        phase: 'validating',
+        phaseLabel: `Sorular denetleniyor (${processed} / ${incomingTotal})...`,
+        processed,
+        total: incomingTotal,
+        percent: Math.min(100, pct),
+        validSoFar,
+        warningSoFar,
+        errorSoFar,
+        duplicateSoFar,
+      });
+      if (processed < incomingTotal) {
+        await yieldToMainThread();
+        sliceStart = performance.now();
+      }
+    }
+  }
+
+  return { rows: validated, aborted: false };
 }
 
 function computeChangedFields(existing: Question, incoming: Partial<Question>): string[] {

@@ -62,14 +62,22 @@ import { AdminSummaryImportPanel } from './AdminSummaryImportPanel';
 
 const OPTION_KEYS: OptionKey[] = ['A', 'B', 'C', 'D', 'E'];
 
+export type AdminContentSubTab = 'pool' | 'single' | 'excel' | 'summaries' | 'taxonomy';
+
 interface AdminContentStudioProps {
   deepLinkQuestionId: string | null;
   onClearDeepLink: () => void;
+  activeSubTab?: AdminContentSubTab;
+  onSubTabChange?: (next: AdminContentSubTab) => void;
+  hideInternalTabs?: boolean;
 }
 
 export const AdminContentStudio: React.FC<AdminContentStudioProps> = ({
   deepLinkQuestionId,
   onClearDeepLink,
+  activeSubTab,
+  onSubTabChange,
+  hideInternalTabs = false,
 }) => {
   const {
     content,
@@ -87,9 +95,12 @@ export const AdminContentStudio: React.FC<AdminContentStudioProps> = ({
     notify,
   } = useApp();
 
-  const [subTab, setSubTab] = useState<'pool' | 'single' | 'excel' | 'summaries' | 'taxonomy'>(
-    'pool',
-  );
+  const [internalSubTab, setInternalSubTab] = useState<AdminContentSubTab>('pool');
+  const subTab: AdminContentSubTab = activeSubTab ?? internalSubTab;
+  const setSubTab = (next: AdminContentSubTab) => {
+    setInternalSubTab(next);
+    onSubTabChange?.(next);
+  };
   const [recentBatchId, setRecentBatchId] = useState<string>('all');
 
   // JSON Veritabanı Yükle & Güncelle (Cihaz + Google Drive)
@@ -819,35 +830,37 @@ export const AdminContentStudio: React.FC<AdminContentStudioProps> = ({
         </div>
       </div>
 
-      {/* Alt Sekmeler */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap gap-1.5">
-          {(
-            [
-              ['pool', 'Soru Havuzu & Toplu Düzenle', Layers],
-              ['excel', 'Excel / Google E-Tablolar / JSON Ekle', FileSpreadsheet],
-              ['summaries', 'Konu Özetleri (Toplu & Editör)', BookOpen],
-              ['single', editingId ? `Düzenle: ${editingId}` : `Yeni Soru (${nextAutoId})`, PlusCircle],
-              ['taxonomy', 'Müfredat (Ünite / Alt Konu) & JSON', Download],
-            ] as const
-          ).map(([id, label, Icon]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setSubTab(id)}
-              className="min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-              style={{
-                backgroundColor: subTab === id ? 'var(--accent-primary)' : 'var(--bg-card)',
-                border: `1px solid ${subTab === id ? 'var(--accent-primary)' : 'var(--border-subtle)'}`,
-                color: subTab === id ? 'var(--accent-contrast)' : 'var(--text-secondary)',
-              }}
-            >
-              <Icon className="w-3.5 h-3.5" />
-              {label}
-            </button>
-          ))}
+      {/* Alt Sekmeler (Yalnızca bağımsız kullanıldığında gösterilir) */}
+      {!hideInternalTabs && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                ['pool', 'Soru Havuzu & Toplu Düzenle', Layers],
+                ['excel', 'Excel / Google E-Tablolar / JSON Ekle', FileSpreadsheet],
+                ['summaries', 'Konu Özetleri (Toplu & Editör)', BookOpen],
+                ['single', editingId ? `Düzenle: ${editingId}` : `Yeni Soru (${nextAutoId})`, PlusCircle],
+                ['taxonomy', 'Müfredat (Ünite / Alt Konu) & JSON', Download],
+              ] as const
+            ).map(([id, label, Icon]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setSubTab(id)}
+                className="min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                style={{
+                  backgroundColor: subTab === id ? 'var(--accent-primary)' : 'var(--bg-card)',
+                  border: `1px solid ${subTab === id ? 'var(--accent-primary)' : 'var(--border-subtle)'}`,
+                  color: subTab === id ? 'var(--accent-contrast)' : 'var(--text-secondary)',
+                }}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
 
       {subTab === 'pool' && (
         <AdminBulkEditPanel

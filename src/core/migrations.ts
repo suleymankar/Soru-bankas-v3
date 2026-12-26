@@ -1,3 +1,4 @@
+import { normalizeTurkishText } from './duplicateGuard';
 import {
   createDemoProgressStore,
   createSeedCommunityStore,
@@ -14,9 +15,85 @@ import type {
   QuestionProgressRecord,
   SyncQueueItem,
   TelemetryStore,
+  TopicDefinition,
   TopicProgressRecord,
   UserAndCommunityStore,
 } from '../types';
+
+export function isLegacyDuplicateUnit1Title(title: string): boolean {
+  const norm = normalizeTurkishText(title);
+  return norm.includes('temel iktisadi kavramlar') && norm.includes('uretim olanaklari');
+}
+
+/**
+ * Mükerrer ve içerisinde hiç soru bulunmayan eski "Ünite 1: Temel İktisadi Kavramlar ve Üretim Olanakları"
+ * başlığını güvenli biçimde temizler (sorusu olan hiçbir üniteye dokunulmaz).
+ */
+export function pruneEmptyDuplicateLegacyTopics(store: ContentStore): {
+  content: ContentStore;
+  removedTopicIds: string[];
+} {
+  if (!Array.isArray(store.topics) || store.topics.length <= 1) {
+    return { content: store, removedTopicIds: [] };
+  }
+
+  const usedTopicIds = new Set(store.questions.map((q) => q.topicId));
+  const usedSubtopicIds = new Set(
+    store.questions.map((q) => q.subtopicId).filter((id): id is string => Boolean(id)),
+  );
+
+  const removedTopicIds: string[] = [];
+  const nextTopics: TopicDefinition[] = [];
+
+  for (const topic of store.topics) {
+    const isTargetLegacyTitle = isLegacyDuplicateUnit1Title(topic.title);
+    const hasQuestions = usedTopicIds.has(topic.id);
+    const hasAnotherUnit1 = store.topics.some(
+      (other) =>
+        other.id !== topic.id &&
+        other.subjectId === topic.subjectId &&
+        (other.order === 1 || other.order === topic.order || other.id === 'mikro-u1'),
+    );
+
+    if (isTargetLegacyTitle && !hasQuestions && hasAnotherUnit1) {
+      removedTopicIds.push(topic.id);
+    } else {
+      nextTopics.push(topic);
+    }
+  }
+
+  if (removedTopicIds.length === 0) {
+    return { content: store, removedTopicIds: [] };
+  }
+
+  const removedTopicSet = new Set(removedTopicIds);
+  const removedSubtopicIds = new Set<string>();
+  const nextSubtopics = (store.subtopics ?? []).filter((st) => {
+    if (removedTopicSet.has(st.topicId) && !usedSubtopicIds.has(st.id)) {
+      removedSubtopicIds.add(st.id);
+      return false;
+    }
+    return true;
+  });
+
+  const nextSummaries = { ...store.summaries };
+  for (const id of removedTopicSet) {
+    delete nextSummaries[id];
+  }
+  for (const id of removedSubtopicIds) {
+    delete nextSummaries[id];
+  }
+
+  return {
+    content: {
+      ...store,
+      topics: nextTopics,
+      subtopics: nextSubtopics,
+      summaries: nextSummaries,
+    },
+    removedTopicIds,
+  };
+}
 
 export function migrateContentStore(raw: Partial<ContentStore> | null): ContentStore {
   const seed = createSeedContentStore();
@@ -37,7 +114,7 @@ export function migrateContentStore(raw: Partial<ContentStore> | null): ContentS
     }
   }
 
-  return {
+  const migrated: ContentStore = {
     schemaVersion: CURRENT_SCHEMA_VERSION,
     exams: Array.isArray(raw.exams) && raw.exams.length > 0 ? raw.exams : seed.exams,
     subjects: Array.isArray(raw.subjects) && raw.subjects.length > 0 ? raw.subjects : seed.subjects,
@@ -62,6 +139,8 @@ export function migrateContentStore(raw: Partial<ContentStore> | null): ContentS
     lastBatchId: raw.lastBatchId,
     updatedAt: raw.updatedAt ?? new Date().toISOString(),
   };
+
+  return pruneEmptyDuplicateLegacyTopics(migrated).content;
 }
 
 export function migrateProgressStore(raw: Partial<ProgressStore> | null): ProgressStore {

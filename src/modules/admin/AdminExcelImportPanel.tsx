@@ -1,13 +1,17 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   ClipboardPaste,
+  Clock,
   Download,
   FileSpreadsheet,
   FileUp,
   HardDrive,
+  Loader2,
   RefreshCw,
+  ShieldCheck,
+  Square,
   Upload,
   Wand2,
   XCircle,
@@ -29,10 +33,11 @@ import {
   buildQuestionsExportWorkbookBlob,
   buildSmartTemplateWorkbookBlob,
   buildSubtopicMappingTemplateBlob,
+  ImportValidationProgress,
   MAX_IMPORT_FILE_BYTES,
   parseDelimitedText,
   parseWorkbookArrayBuffer,
-  validateImportRows,
+  validateImportRowsAsync,
 } from '../../core/xlsxImporter';
 import type {
   ImportValidatedRow,
@@ -42,6 +47,22 @@ import type {
 
 interface AdminExcelImportPanelProps {
   onImportComplete?: (batchId: string) => void;
+}
+
+const PREVIEW_PAGE_SIZE = 50;
+
+function waitForPaint(): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, 30);
+  });
+}
+
+function formatElapsed(ms: number): string {
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(1)} sn`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.floor(secs % 60);
+  return `${mins} dk ${String(rem).padStart(2, '0')} sn`;
 }
 
 export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
@@ -60,15 +81,55 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
   const [jsonText, setJsonText] = useState<string>('');
 
   const [fileBuffer, setFileBuffer] = useState<ArrayBuffer | null>(null);
+  const [cachedSheetRows, setCachedSheetRows] = useState<{
+    sheet: string;
+    rows: Record<string, string>[];
+  } | null>(null);
+  const [stagedDelimitedText, setStagedDelimitedText] = useState<string>('');
   const [fileName, setFileName] = useState<string>('');
   const [sheetNames, setSheetNames] = useState<string[]>([]);
   const [selectedSheet, setSelectedSheet] = useState<string>('');
 
   const [validatedRows, setValidatedRows] = useState<ImportValidatedRow[]>([]);
+  const [isChecked, setIsChecked] = useState<boolean>(false);
   const [compareRowNumber, setCompareRowNumber] = useState<number | null>(null);
+  const [previewFilter, setPreviewFilter] = useState<'all' | 'importable' | 'warning' | 'error'>('all');
+  const [previewPage, setPreviewPage] = useState<number>(1);
+
+  // Canlı işlem durumu (donma önleyici sayaç + aşama + geçen süre)
+  const [isReadingFile, setIsReadingFile] = useState<boolean>(false);
+  const [isChecking, setIsChecking] = useState<boolean>(false);
+  const [isUploading, setIsUploading] = useState<boolean>(false);
+  const [checkProgress, setCheckProgress] = useState<ImportValidationProgress | null>(null);
+  const [lastCheckDurationMs, setLastCheckDurationMs] = useState<number | null>(null);
+  const [activeOpStartMs, setActiveOpStartMs] = useState<number | null>(null);
+  const [elapsedMs, setElapsedMs] = useState<number>(0);
+
+  const checkAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
+  const previewSectionRef = useRef<HTMLDivElement | null>(null);
   const [driveModalOpen, setDriveModalOpen] = useState(false);
+
+  const isBusy = isReadingFile || isChecking || isUploading;
+
+  useEffect(() => {
+    if (!activeOpStartMs) {
+      setElapsedMs(0);
+      return;
+    }
+    setElapsedMs(Date.now() - activeOpStartMs);
+    const id = window.setInterval(() => {
+      setElapsedMs(Date.now() - activeOpStartMs);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [activeOpStartMs]);
+
+  useEffect(() => {
+    return () => {
+      checkAbortRef.current?.abort();
+    };
+  }, []);
 
   const canonicalTopics = useMemo(
     () =>
@@ -96,8 +157,33 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
     [canonicalSubtopics, lockedTopicId],
   );
 
-  const runValidation = (
+  const hasStagedSource = useMemo(() => {
+    if (inputMode === 'excel') {
+      return Boolean(fileBuffer || stagedDelimitedText.trim());
+    }
+    if (inputMode === 'paste') {
+      return pasteText.trim().length > 0;
+    }
+    return jsonText.trim().length > 0;
+  }, [inputMode, fileBuffer, stagedDelimitedText, pasteText, jsonText]);
+
+  const invalidateCheckState = () => {
+    setIsChecked(false);
+    setValidatedRows([]);
+    setCompareRowNumber(null);
+    setPreviewFilter('all');
+    setPreviewPage(1);
+    setLastCheckDurationMs(null);
+  };
+
+  const handleCancelCheck = () => {
+    checkAbortRef.current?.abort();
+  };
+
+  const runValidationAsync = async (
     rawRows: Record<string, string>[],
+    signal: AbortSignal,
+    startedAt: number,
     nextUpsert = upsertMode,
     nextLockedTopicId = lockedTopicId,
     nextLockedSubtopicId = lockedSubtopicId,
@@ -105,10 +191,12 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
   ) => {
     if (rawRows.length === 0) {
       setValidatedRows([]);
-      notify('Ayrıştırılacak dolu satır bulunamadı.', 'warning');
+      setIsChecked(false);
+      notify('Kontrol edilecek dolu soru satırı bulunamadı.', 'warning');
       return;
     }
-    const rows = validateImportRows({
+
+    const { rows, aborted } = await validateImportRowsAsync({
       rawRows,
       content,
       upsertMode: nextUpsert,
@@ -116,12 +204,40 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
       lockedTopicId: nextLockedTopicId,
       lockedSubtopicId: nextLockedSubtopicId,
       requireSubtopic: nextRequireSubtopic,
+      signal,
+      onProgress: (prog) => {
+        setCheckProgress(prog);
+      },
     });
+
+    if (aborted) {
+      notify('Soru kontrol işlemi iptal edildi.', 'info');
+      return;
+    }
+
+    const duration = Date.now() - startedAt;
+    setLastCheckDurationMs(duration);
     setValidatedRows(rows);
+    setIsChecked(true);
     setCompareRowNumber(null);
+    setPreviewFilter('all');
+    setPreviewPage(1);
+
+    const errCount = rows.filter((r) => r.errors.length > 0).length;
+    const validCount = rows.filter((r) => r.errors.length === 0 && r.userDecision !== 'skip').length;
+    notify(
+      errCount > 0
+        ? `Kontrol ${formatElapsed(duration)} içinde tamamlandı: ${rows.length} satır incelendi (${validCount} uygun, ${errCount} hatalı).`
+        : `Kontrol ${formatElapsed(duration)} içinde tamamlandı: ${rows.length} satır incelendi; sorular yüklemeye hazır.`,
+      errCount > 0 ? 'warning' : 'success',
+    );
+    window.setTimeout(() => {
+      previewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
   };
 
   const handleFileSelected = async (file: File) => {
+    if (isBusy) return;
     if (file.size > MAX_IMPORT_FILE_BYTES) {
       notify('Dosya boyutu 5 MB sınırını aşıyor. Lütfen daha küçük parçalara bölün.', 'error');
       return;
@@ -129,112 +245,210 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
 
     const lower = file.name.toLowerCase();
     setFileName(file.name);
+    invalidateCheckState();
+    setIsReadingFile(true);
+    setActiveOpStartMs(Date.now());
 
     try {
+      await waitForPaint();
+
       if (lower.endsWith('.json')) {
         const txt = await fileAdapter.readTextFile(file);
         setInputMode('json');
         setJsonText(txt);
-        processJsonString(txt, true);
+        setFileBuffer(null);
+        setCachedSheetRows(null);
+        setStagedDelimitedText('');
+        setSheetNames([]);
+        setSelectedSheet('');
+        notify(`"${file.name}" yüklendi. Devam etmek için "Eklenen Soruları Kontrol Et" düğmesine basın.`, 'info');
         return;
       }
 
       if (lower.endsWith('.csv') || lower.endsWith('.tsv') || lower.endsWith('.txt')) {
         const txt = await fileAdapter.readTextFile(file);
-        const rows = parseDelimitedText(txt);
         setSheetNames([]);
         setSelectedSheet('');
         setFileBuffer(null);
-        runValidation(rows);
+        setCachedSheetRows(null);
+        setStagedDelimitedText(txt);
+        notify(`"${file.name}" hazırlandı. Devam etmek için "Eklenen Soruları Kontrol Et" düğmesine basın.`, 'info');
         return;
       }
 
       const buf = await fileAdapter.readArrayBuffer(file);
       setFileBuffer(buf);
+      setStagedDelimitedText('');
       const parsed = parseWorkbookArrayBuffer(buf);
       setSheetNames(parsed.sheetNames);
       setSelectedSheet(parsed.selectedSheet);
-      runValidation(parsed.rows);
+      setCachedSheetRows({ sheet: parsed.selectedSheet, rows: parsed.rows });
+      notify(
+        `"${file.name}" dosyası okundu (${parsed.rows.length} satır). Şimdi "Eklenen Soruları Kontrol Et" düğmesine basın.`,
+        'info',
+      );
     } catch (err) {
       notify(
         err instanceof Error ? err.message : 'Dosya okunurken beklenmeyen bir hata oluştu.',
         'error',
       );
+    } finally {
+      setIsReadingFile(false);
+      setActiveOpStartMs(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
 
   const handleSheetChange = (sheet: string) => {
-    if (!fileBuffer) return;
+    if (!fileBuffer || isBusy) return;
     setSelectedSheet(sheet);
-    const parsed = parseWorkbookArrayBuffer(fileBuffer, sheet);
-    runValidation(parsed.rows);
+    setCachedSheetRows(null);
+    invalidateCheckState();
   };
 
-  const handleParsePasted = () => {
-    const rows = parseDelimitedText(pasteText);
-    runValidation(rows);
+  const parseJsonToRows = (
+    raw: string,
+    autoUpsertIfFullPackage = false,
+  ): { rows: Record<string, string>[]; shouldEnableUpsert: boolean } | null => {
+    const parsed = JSON.parse(raw);
+    const isFullPackage = Boolean(
+      parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        parsed.content &&
+        Array.isArray(parsed.content.questions),
+    );
+    const arr: Record<string, unknown>[] = Array.isArray(parsed)
+      ? parsed
+      : isFullPackage
+        ? parsed.content.questions
+        : Array.isArray(parsed?.questions)
+          ? parsed.questions
+          : [];
+    if (arr.length === 0) {
+      notify('JSON içinde geçerli bir soru dizisi bulunamadı.', 'error');
+      return null;
+    }
+    const normalizedRows: Record<string, string>[] = arr.map((item) => {
+      const opts = (item.options as Record<string, unknown> | undefined) ?? {};
+      const dist = (item.distractorAnalysis as Record<string, unknown> | undefined) ?? {};
+      return {
+        id: String(item.id ?? ''),
+        subjectId: String(item.subjectId ?? 'mikro'),
+        topicId: String(item.topicId ?? ''),
+        subtopicId: String(item.subtopicId ?? ''),
+        examTags: Array.isArray(item.examTags)
+          ? item.examTags.join(', ')
+          : String(item.examTags ?? 'kpss-a'),
+        stem: String(item.stem ?? ''),
+        optionA: String(opts.A ?? item.optionA ?? ''),
+        optionB: String(opts.B ?? item.optionB ?? ''),
+        optionC: String(opts.C ?? item.optionC ?? ''),
+        optionD: String(opts.D ?? item.optionD ?? ''),
+        optionE: String(opts.E ?? item.optionE ?? ''),
+        correctOption: String(item.correctOption ?? ''),
+        initialDifficulty: String(item.initialDifficulty ?? 'medium'),
+        cognitiveLevel: String(item.cognitiveLevel ?? 'comprehension'),
+        hint: String(item.hint ?? ''),
+        solution: String(item.solution ?? ''),
+        svgChart: String(item.svgChart ?? ''),
+        status: String(item.status ?? 'active'),
+        distractorA: String(dist.A ?? ''),
+        distractorB: String(dist.B ?? ''),
+        distractorC: String(dist.C ?? ''),
+        distractorD: String(dist.D ?? ''),
+        distractorE: String(dist.E ?? ''),
+      };
+    });
+
+    const shouldEnableUpsert = upsertMode || (autoUpsertIfFullPackage && isFullPackage);
+    if (shouldEnableUpsert && !upsertMode) {
+      setUpsertMode(true);
+    }
+    return { rows: normalizedRows, shouldEnableUpsert };
   };
 
-  const processJsonString = (raw: string, autoUpsertIfFullPackage = false) => {
+  const handleCheckStagedQuestions = async () => {
+    if (isBusy) return;
+    if (!hasStagedSource) {
+      notify('Önce bir dosya seçin veya soru verisi yapıştırın.', 'warning');
+      return;
+    }
+
+    const abortController = new AbortController();
+    checkAbortRef.current = abortController;
+    const startedAt = Date.now();
+
+    setIsChecking(true);
+    setActiveOpStartMs(startedAt);
+    setCheckProgress({
+      phase: 'parsing',
+      phaseLabel: 'Kaynak dosya satırları hazırlanıyor...',
+      processed: 0,
+      total: 0,
+      percent: 3,
+      validSoFar: 0,
+      warningSoFar: 0,
+      errorSoFar: 0,
+      duplicateSoFar: 0,
+    });
+
     try {
-      const parsed = JSON.parse(raw);
-      const isFullPackage = Boolean(
-        parsed &&
-          typeof parsed === 'object' &&
-          !Array.isArray(parsed) &&
-          parsed.content &&
-          Array.isArray(parsed.content.questions),
-      );
-      const arr: Record<string, unknown>[] = Array.isArray(parsed)
-        ? parsed
-        : isFullPackage
-          ? parsed.content.questions
-          : Array.isArray(parsed?.questions)
-            ? parsed.questions
-            : [];
-      if (arr.length === 0) {
-        notify('JSON içinde geçerli bir soru dizisi bulunamadı.', 'error');
+      // Tarayıcının canlı ilerleme panelini çizmesine fırsat ver
+      await waitForPaint();
+      if (abortController.signal.aborted) return;
+
+      if (inputMode === 'excel') {
+        if (fileBuffer) {
+          let rows: Record<string, string>[];
+          if (cachedSheetRows && cachedSheetRows.sheet === selectedSheet) {
+            rows = cachedSheetRows.rows;
+          } else {
+            const parsed = parseWorkbookArrayBuffer(fileBuffer, selectedSheet || undefined);
+            rows = parsed.rows;
+            setCachedSheetRows({ sheet: parsed.selectedSheet, rows });
+          }
+          await runValidationAsync(rows, abortController.signal, startedAt);
+          return;
+        }
+        if (stagedDelimitedText.trim()) {
+          const rows = parseDelimitedText(stagedDelimitedText);
+          await runValidationAsync(rows, abortController.signal, startedAt);
+          return;
+        }
+      } else if (inputMode === 'paste') {
+        const rows = parseDelimitedText(pasteText);
+        await runValidationAsync(rows, abortController.signal, startedAt);
+        return;
+      } else if (inputMode === 'json') {
+        let jsonRes: { rows: Record<string, string>[]; shouldEnableUpsert: boolean } | null = null;
+        try {
+          jsonRes = parseJsonToRows(jsonText, true);
+        } catch {
+          notify('JSON sözdizimi geçersiz. Lütfen formatı kontrol edin.', 'error');
+          return;
+        }
+        if (jsonRes) {
+          await runValidationAsync(
+            jsonRes.rows,
+            abortController.signal,
+            startedAt,
+            jsonRes.shouldEnableUpsert,
+          );
+        }
         return;
       }
-      const normalizedRows: Record<string, string>[] = arr.map((item) => {
-        const opts = (item.options as Record<string, unknown> | undefined) ?? {};
-        const dist = (item.distractorAnalysis as Record<string, unknown> | undefined) ?? {};
-        return {
-          id: String(item.id ?? ''),
-          subjectId: String(item.subjectId ?? 'mikro'),
-          topicId: String(item.topicId ?? ''),
-          subtopicId: String(item.subtopicId ?? ''),
-          examTags: Array.isArray(item.examTags)
-            ? item.examTags.join(', ')
-            : String(item.examTags ?? 'kpss-a'),
-          stem: String(item.stem ?? ''),
-          optionA: String(opts.A ?? item.optionA ?? ''),
-          optionB: String(opts.B ?? item.optionB ?? ''),
-          optionC: String(opts.C ?? item.optionC ?? ''),
-          optionD: String(opts.D ?? item.optionD ?? ''),
-          optionE: String(opts.E ?? item.optionE ?? ''),
-          correctOption: String(item.correctOption ?? ''),
-          initialDifficulty: String(item.initialDifficulty ?? 'medium'),
-          cognitiveLevel: String(item.cognitiveLevel ?? 'comprehension'),
-          hint: String(item.hint ?? ''),
-          solution: String(item.solution ?? ''),
-          svgChart: String(item.svgChart ?? ''),
-          status: String(item.status ?? 'active'),
-          distractorA: String(dist.A ?? ''),
-          distractorB: String(dist.B ?? ''),
-          distractorC: String(dist.C ?? ''),
-          distractorD: String(dist.D ?? ''),
-          distractorE: String(dist.E ?? ''),
-        };
-      });
-
-      const shouldEnableUpsert = upsertMode || (autoUpsertIfFullPackage && isFullPackage);
-      if (shouldEnableUpsert && !upsertMode) {
-        setUpsertMode(true);
-      }
-      runValidation(normalizedRows, shouldEnableUpsert);
-    } catch {
-      notify('JSON sözdizimi geçersiz. Lütfen formatı kontrol edin.', 'error');
+      notify('Kontrol edilecek veri bulunamadı.', 'warning');
+    } catch (err) {
+      notify(
+        err instanceof Error ? err.message : 'Sorular kontrol edilirken bir hata oluştu.',
+        'error',
+      );
+    } finally {
+      checkAbortRef.current = null;
+      setIsChecking(false);
+      setCheckProgress(null);
+      setActiveOpStartMs(null);
     }
   };
 
@@ -245,7 +459,8 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
       const txt = await fileAdapter.readTextFile(file);
       setFileName(file.name);
       setJsonText(txt);
-      processJsonString(txt, true);
+      invalidateCheckState();
+      notify(`"${file.name}" hazırlandı. Şimdi "Eklenen Soruları Kontrol Et" düğmesine basın.`, 'info');
     } catch {
       notify('JSON dosyası okunamadı.', 'error');
     } finally {
@@ -255,34 +470,30 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
 
   const handleToggleUpsertMode = (next: boolean) => {
     setUpsertMode(next);
-    if (validatedRows.length > 0) {
-      const rawRows = validatedRows.map((r) => r.rawRow);
-      runValidation(rawRows, next, lockedTopicId, lockedSubtopicId, requireSubtopic);
+    if (isChecked) {
+      invalidateCheckState();
     }
   };
 
   const handleLockedTopicChange = (nextTopic: string) => {
     setLockedTopicId(nextTopic);
     setLockedSubtopicId('');
-    if (validatedRows.length > 0) {
-      const rawRows = validatedRows.map((r) => r.rawRow);
-      runValidation(rawRows, upsertMode, nextTopic, '', requireSubtopic);
+    if (isChecked) {
+      invalidateCheckState();
     }
   };
 
   const handleLockedSubtopicChange = (nextSub: string) => {
     setLockedSubtopicId(nextSub);
-    if (validatedRows.length > 0) {
-      const rawRows = validatedRows.map((r) => r.rawRow);
-      runValidation(rawRows, upsertMode, lockedTopicId, nextSub, requireSubtopic);
+    if (isChecked) {
+      invalidateCheckState();
     }
   };
 
   const handleToggleRequireSubtopic = (next: boolean) => {
     setRequireSubtopic(next);
-    if (validatedRows.length > 0) {
-      const rawRows = validatedRows.map((r) => r.rawRow);
-      runValidation(rawRows, upsertMode, lockedTopicId, lockedSubtopicId, next);
+    if (isChecked) {
+      invalidateCheckState();
     }
   };
 
@@ -432,17 +643,21 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
     return { importable, skipped, pendingSimilarity, errorCount, routedToOtherCount };
   }, [validatedRows]);
 
-  const handleCommitImport = () => {
+  const handleCommitImport = async () => {
+    if (isBusy) return;
     if (summary.importable.length === 0) {
       notify('İçe aktarılacak geçerli satır bulunmuyor.', 'warning');
       return;
     }
 
+    setIsUploading(true);
+    setActiveOpStartMs(Date.now());
     const batchId = `paket-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}`;
     const now = new Date().toISOString();
 
     // Atomik kayıt (Rollback garantili: müfredat korunur, uyumsuzlar yalnızca "Diğer" başlığına açılır, ProgressStore'a hiç dokunulmaz)
     try {
+      await waitForPaint();
       let insertedCount = 0;
       let updatedCount = 0;
       let savedToOtherCount = 0;
@@ -613,16 +828,27 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
           : `İşlem tamamlandı: ${insertedCount} yeni soru eklendi, ${updatedCount} soru güncellendi. Müfredat ve ProgressStore korundu.`,
         savedToOtherCount > 0 ? 'warning' : 'success',
       );
-      void publishContentToCloud(nextContent);
+      await publishContentToCloud(nextContent);
       setValidatedRows([]);
+      setIsChecked(false);
+      setFileBuffer(null);
+      setCachedSheetRows(null);
+      setStagedDelimitedText('');
+      setFileName('');
+      setSheetNames([]);
+      setSelectedSheet('');
       setPasteText('');
       setJsonText('');
+      setLastCheckDurationMs(null);
       if (onImportComplete) onImportComplete(batchId);
     } catch (err) {
       notify(
         `Atomik kayıt geri alındı (Rollback): ${err instanceof Error ? err.message : 'Hata'}`,
         'error',
       );
+    } finally {
+      setIsUploading(false);
+      setActiveOpStartMs(null);
     }
   };
 
@@ -666,6 +892,29 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
   const comparedRow = compareRowNumber
     ? validatedRows.find((r) => r.rowNumber === compareRowNumber)
     : null;
+
+  const importableRowNumbers = useMemo(
+    () => new Set(summary.importable.map((r) => r.rowNumber)),
+    [summary.importable],
+  );
+
+  const filteredPreviewRows = useMemo(() => {
+    if (previewFilter === 'all') return validatedRows;
+    if (previewFilter === 'importable') {
+      return validatedRows.filter((r) => importableRowNumbers.has(r.rowNumber));
+    }
+    if (previewFilter === 'error') {
+      return validatedRows.filter((r) => r.errors.length > 0);
+    }
+    return validatedRows.filter((r) => r.errors.length === 0 && r.warnings.length > 0);
+  }, [validatedRows, previewFilter, importableRowNumbers]);
+
+  const totalPreviewPages = Math.max(1, Math.ceil(filteredPreviewRows.length / PREVIEW_PAGE_SIZE));
+  const safePreviewPage = Math.min(previewPage, totalPreviewPages);
+  const pagedPreviewRows = useMemo(() => {
+    const start = (safePreviewPage - 1) * PREVIEW_PAGE_SIZE;
+    return filteredPreviewRows.slice(start, start + PREVIEW_PAGE_SIZE);
+  }, [filteredPreviewRows, safePreviewPage]);
 
   return (
     <div className="space-y-5">
@@ -827,34 +1076,50 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
         </div>
       </div>
 
-      {/* 3 Yükleme Yolu Sekmeleri */}
+      {/* 1. Veri Kaynağı ve 2 Adımlı Kontrol -> Yükleme Alanı */}
       <div
         className="rounded-xl p-5 space-y-4"
         style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-subtle)' }}
       >
-        <div className="flex flex-wrap gap-2">
-          {(
-            [
-              ['excel', 'Excel (.xlsx / .csv) Sürükle-Bırak', FileUp],
-              ['paste', 'Google E-Tablolar Kopyala-Yapıştır', ClipboardPaste],
-              ['json', 'Toplu JSON İçe Aktar', RefreshCw],
-            ] as const
-          ).map(([id, label, Icon]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setInputMode(id)}
-              className="min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-              style={{
-                backgroundColor: inputMode === id ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                border: `1px solid ${inputMode === id ? 'var(--accent-primary)' : 'var(--border-subtle)'}`,
-                color: inputMode === id ? 'var(--accent-primary)' : 'var(--text-secondary)',
-              }}
-            >
-              <Icon className="w-3.5 h-3.5" />
-              {label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+              1. Soru Kaynağını Seçin veya Yapıştırın
+            </div>
+            <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-muted)' }}>
+              Soruları ekledikten sonra önce kontrol edin, ardından kontrol edilmiş soruları yükleyin.
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                ['excel', 'Excel / CSV', FileUp],
+                ['paste', 'Tablo Yapıştır', ClipboardPaste],
+                ['json', 'JSON / Drive', RefreshCw],
+              ] as const
+            ).map(([id, label, Icon]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  if (inputMode !== id) {
+                    setInputMode(id);
+                    invalidateCheckState();
+                  }
+                }}
+                className="min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                style={{
+                  backgroundColor: inputMode === id ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                  border: `1px solid ${inputMode === id ? 'var(--accent-primary)' : 'var(--border-subtle)'}`,
+                  color: inputMode === id ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                }}
+              >
+                <Icon className="w-3.5 h-3.5 shrink-0" />
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
 
         {inputMode === 'excel' && (
@@ -864,10 +1129,10 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
               onDrop={(e) => {
                 e.preventDefault();
                 const file = e.dataTransfer.files?.[0];
-                if (file) handleFileSelected(file);
+                if (file) void handleFileSelected(file);
               }}
               onClick={() => fileInputRef.current?.click()}
-              className="rounded-xl p-8 text-center space-y-2 cursor-pointer transition-colors"
+              className="rounded-xl p-7 text-center space-y-2 cursor-pointer transition-colors"
               style={{
                 backgroundColor: 'var(--bg-elevated)',
                 border: '2px dashed var(--border-strong)',
@@ -881,12 +1146,11 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
                 .xlsx veya .csv dosyasını buraya sürükleyin ya da tıklayıp seçin
               </div>
               <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                Tam çevrimdışı yerel SheetJS motoru · Maks. 5 MB · &ldquo;0&rdquo; korumalı ·
-                DuplicateGuard + SVG XSS + KaTeX denetimli
+                Yerel SheetJS motoru · Maks. 5 MB · DuplicateGuard + SVG XSS + KaTeX denetimli
               </div>
               {fileName && (
                 <div className="text-xs font-mono-num pt-1" style={{ color: 'var(--accent-primary)' }}>
-                  Yüklü dosya: {fileName}
+                  Seçili dosya: {fileName}
                 </div>
               )}
               <input
@@ -895,7 +1159,7 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
                 accept=".xlsx,.xls,.csv,.tsv,.json"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
-                  if (file) handleFileSelected(file);
+                  if (file) void handleFileSelected(file);
                 }}
                 className="hidden"
               />
@@ -926,15 +1190,18 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
         )}
 
         {inputMode === 'paste' && (
-          <div className="space-y-3">
+          <div className="space-y-2.5">
             <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
               Google E-Tablolar veya Excel&apos;den başlık satırıyla birlikte kopyalayıp aşağıya
-              yapıştırın (sekme/tab ayrıcı otomatik algılanır; Türkçe başlıklar desteklenir).
+              yapıştırın (sekme/tab ayırıcı otomatik algılanır; Türkçe başlıklar desteklenir).
             </p>
             <textarea
               rows={6}
               value={pasteText}
-              onChange={(e) => setPasteText(e.target.value)}
+              onChange={(e) => {
+                setPasteText(e.target.value);
+                if (isChecked) invalidateCheckState();
+              }}
               placeholder={'subjectId\ttopicId\tstem\toptionA\toptionB\toptionC\toptionD\toptionE\tcorrectOption\tsolution'}
               className="w-full p-3 rounded-lg text-xs font-mono-num"
               style={{
@@ -943,17 +1210,6 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
                 color: 'var(--text-primary)',
               }}
             />
-            <button
-              type="button"
-              onClick={handleParsePasted}
-              className="min-h-[40px] px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer"
-              style={{
-                backgroundColor: 'var(--accent-primary)',
-                color: 'var(--accent-contrast)',
-              }}
-            >
-              Yapıştırılan Tabloyu Doğrula
-            </button>
           </div>
         )}
 
@@ -969,7 +1225,7 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
               <button
                 type="button"
                 onClick={() => jsonFileInputRef.current?.click()}
-                className="min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[38px] px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
                   border: '1px solid var(--border-strong)',
@@ -977,7 +1233,7 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
                 }}
               >
                 <Upload className="w-3.5 h-3.5" />
-                Cihazdan JSON Dosyası Seç
+                Cihazdan JSON Seç
               </button>
               <input
                 ref={jsonFileInputRef}
@@ -990,7 +1246,7 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
               <button
                 type="button"
                 onClick={() => setDriveModalOpen(true)}
-                className="min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[38px] px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 style={{
                   backgroundColor: 'var(--accent-soft)',
                   border: '1px solid var(--accent-primary)',
@@ -998,7 +1254,7 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
                 }}
               >
                 <HardDrive className="w-3.5 h-3.5" />
-                Google Drive&apos;dan JSON Seç
+                Google Drive&apos;dan Seç
               </button>
 
               {fileName && (
@@ -1011,7 +1267,10 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
             <textarea
               rows={6}
               value={jsonText}
-              onChange={(e) => setJsonText(e.target.value)}
+              onChange={(e) => {
+                setJsonText(e.target.value);
+                if (isChecked) invalidateCheckState();
+              }}
               placeholder='[{"subjectId":"mikro","topicId":"mikro-u1","stem":"...","options":{"A":"0","B":"1","C":"2","D":"3","E":"4"},"correctOption":"A","solution":"..."}]'
               className="w-full p-3 rounded-lg text-xs font-mono-num"
               style={{
@@ -1020,19 +1279,204 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
                 color: 'var(--text-primary)',
               }}
             />
-            <button
-              type="button"
-              onClick={() => processJsonString(jsonText, true)}
-              className="min-h-[40px] px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer"
-              style={{
-                backgroundColor: 'var(--accent-primary)',
-                color: 'var(--accent-contrast)',
-              }}
-            >
-              JSON Paketini Doğrula
-            </button>
           </div>
         )}
+
+        {/* 2. Zorunlu İki Adımlı İşlem Çubuğu: Önce Kontrol Et -> Sonra Kontrol Edilmiş Soruları Yükle */}
+        <div
+          className="pt-4 space-y-3"
+          style={{ borderTop: '1px solid var(--border-subtle)' }}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5 text-xs">
+              <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                2. Kontrol ve Yükleme İşlemi
+              </div>
+              <div
+                style={{
+                  color: isBusy
+                    ? 'var(--accent-primary)'
+                    : isChecked
+                      ? summary.importable.length > 0
+                        ? 'var(--status-success-text)'
+                        : 'var(--status-warn-text)'
+                      : 'var(--text-muted)',
+                }}
+              >
+                {isReadingFile
+                  ? 'Seçilen dosya okunuyor ve satırlar hazırlanıyor...'
+                  : isChecking
+                    ? checkProgress?.phaseLabel || 'Sorular denetleniyor...'
+                    : isUploading
+                      ? 'Kontrol edilmiş sorular kaydediliyor ve Firebase bulutuna gönderiliyor...'
+                      : !hasStagedSource
+                        ? 'Başlamak için yukarıdan dosya seçin veya soru metni yapıştırın.'
+                        : !isChecked
+                          ? 'Kaynak hazır — yüklemeden önce mutlaka kontrol adımını çalıştırın.'
+                          : summary.importable.length > 0
+                            ? `Kontrol tamamlandı${lastCheckDurationMs !== null ? ` (${formatElapsed(lastCheckDurationMs)})` : ''}: ${summary.importable.length} soru yüklenmeye hazır${
+                                summary.errorCount > 0 ? ` (${summary.errorCount} hatalı satır hariç)` : ''
+                              }.`
+                            : 'Kontrol tamamlandı ancak yüklenebilir geçerli satır bulunamadı.'}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleCheckStagedQuestions()}
+                disabled={!hasStagedSource || isBusy}
+                className="min-h-[42px] px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-40"
+                style={{
+                  backgroundColor: isChecked ? 'var(--bg-elevated)' : 'var(--accent-soft)',
+                  border: `1px solid ${isChecked ? 'var(--border-strong)' : 'var(--accent-primary)'}`,
+                  color: isChecked ? 'var(--text-primary)' : 'var(--accent-primary)',
+                }}
+              >
+                {isChecking ? (
+                  <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                ) : (
+                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                )}
+                {isChecking ? 'Kontrol Ediliyor...' : 'Eklenen Soruları Kontrol Et'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleCommitImport()}
+                disabled={!isChecked || summary.importable.length === 0 || isBusy}
+                className="min-h-[42px] px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-40"
+                style={{
+                  backgroundColor: 'var(--accent-primary)',
+                  color: 'var(--accent-contrast)',
+                }}
+              >
+                {isUploading ? (
+                  <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+                ) : (
+                  <Upload className="w-4 h-4 shrink-0" />
+                )}
+                {isUploading
+                  ? 'Yükleniyor...'
+                  : isChecked && summary.importable.length > 0
+                    ? `Kontrol Edilmiş Soruları Yükle (${summary.importable.length})`
+                    : 'Kontrol Edilmiş Soruları Yükle'}
+              </button>
+            </div>
+          </div>
+
+          {/* Canlı İlerleme, Sayaç ve Geçen Süre Göstergesi */}
+          {isBusy && (
+            <div
+              className="rounded-xl p-4 space-y-2.5"
+              role="status"
+              aria-live="polite"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                border: '1px solid var(--accent-primary)',
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  <Loader2
+                    className="w-4 h-4 shrink-0 animate-spin"
+                    style={{ color: 'var(--accent-primary)' }}
+                  />
+                  <span>
+                    {isReadingFile
+                      ? `Dosya okunuyor: ${fileName || 'Seçili dosya'}...`
+                      : isUploading
+                        ? `${summary.importable.length} soru kaydediliyor ve buluta yayınlanıyor...`
+                        : checkProgress?.phaseLabel ?? 'Kontrol başlatılıyor...'}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-3 text-xs font-mono-num">
+                  <span
+                    className="inline-flex items-center gap-1"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    Geçen süre: {formatElapsed(elapsedMs)}
+                  </span>
+
+                  {isChecking && checkProgress && (
+                    <span className="font-bold" style={{ color: 'var(--accent-primary)' }}>
+                      %{checkProgress.percent}
+                    </span>
+                  )}
+
+                  {isChecking && (
+                    <button
+                      type="button"
+                      onClick={handleCancelCheck}
+                      className="px-2.5 py-1 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--status-error-bg)',
+                        border: '1px solid var(--status-error-border)',
+                        color: 'var(--status-error-text)',
+                      }}
+                    >
+                      <Square className="w-3 h-3" />
+                      İptal Et
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* İlerleme Çubuğu */}
+              <div
+                className="h-2 w-full rounded-full overflow-hidden"
+                style={{ backgroundColor: 'var(--bg-card)' }}
+              >
+                <div
+                  className="h-full rounded-full transition-all duration-150"
+                  style={{
+                    width: `${
+                      isChecking && checkProgress
+                        ? Math.max(4, checkProgress.percent)
+                        : isUploading
+                          ? 85
+                          : 35
+                    }%`,
+                    backgroundColor: 'var(--accent-primary)',
+                  }}
+                />
+              </div>
+
+              {/* Canlı Satır Sayacı */}
+              {isChecking && checkProgress && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num">
+                  <span style={{ color: 'var(--text-secondary)' }}>
+                    {checkProgress.total > 0
+                      ? checkProgress.phase === 'indexing'
+                        ? `İndekslenen havuz: ${checkProgress.processed} / ${checkProgress.total}`
+                        : `İncelenen soru: ${checkProgress.processed} / ${checkProgress.total}`
+                      : 'Satırlar ayrıştırılıyor...'}
+                  </span>
+                  {checkProgress.phase === 'validating' && (
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span style={{ color: 'var(--status-success-text)' }}>
+                        Uygun: {checkProgress.validSoFar}
+                      </span>
+                      <span style={{ color: 'var(--status-warn-text)' }}>
+                        Uyarı/Benzer: {checkProgress.warningSoFar}
+                      </span>
+                      <span style={{ color: 'var(--status-error-text)' }}>
+                        Hatalı: {checkProgress.errorSoFar}
+                      </span>
+                      {checkProgress.duplicateSoFar > 0 && (
+                        <span style={{ color: 'var(--text-muted)' }}>
+                          Mükerrer: {checkProgress.duplicateSoFar}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       <GoogleDriveJsonModal
@@ -1042,24 +1486,29 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
           setFileName(pickedName);
           setInputMode('json');
           setJsonText(text);
-          processJsonString(text, true);
+          invalidateCheckState();
+          notify(
+            `"${pickedName}" Google Drive'dan alındı. Şimdi "Eklenen Soruları Kontrol Et" düğmesine basın.`,
+            'info',
+          );
         }}
       />
 
-      {/* 3 Durumlu Doğrulama Önizleme Tablosu */}
-      {validatedRows.length > 0 && (
+      {/* 3. Kontrol Sonucu ve Satır Önizleme Tablosu */}
+      {isChecked && validatedRows.length > 0 && (
         <div
+          ref={previewSectionRef}
           className="rounded-xl overflow-hidden space-y-4 p-5"
           style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-subtle)' }}
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
-                Doğrulama ve DuplicateGuard Önizleme Tablosu ({validatedRows.length} satır)
+                3. Kontrol Sonucu ve Önizleme Tablosu ({validatedRows.length} satır)
               </h3>
               <div className="text-xs mt-0.5 flex flex-wrap gap-3 font-mono-num">
                 <span style={{ color: 'var(--status-success-text)' }}>
-                  Kaydedilecek: {summary.importable.length}
+                  Yüklenecek: {summary.importable.length}
                 </span>
                 {summary.routedToOtherCount > 0 && (
                   <span style={{ color: 'var(--status-warn-text)' }} className="font-semibold">
@@ -1081,7 +1530,7 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
                 <button
                   type="button"
                   onClick={handleDownloadErrorRows}
-                  className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                  className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',
                     border: '1px solid var(--border-strong)',
@@ -1089,23 +1538,103 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
                   }}
                 >
                   <Download className="w-3.5 h-3.5" />
-                  Hatalı/Uyarılı Satırları Excel İndir
+                  Hatalı Satırları Excel İndir
                 </button>
               )}
 
               <button
                 type="button"
-                onClick={handleCommitImport}
-                disabled={summary.importable.length === 0}
-                className="min-h-[40px] px-4 py-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-40"
+                onClick={() => void handleCommitImport()}
+                disabled={summary.importable.length === 0 || isBusy}
+                className="min-h-[40px] px-4 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-40"
                 style={{
                   backgroundColor: 'var(--accent-primary)',
                   color: 'var(--accent-contrast)',
                 }}
               >
-                Yalnızca Geçerli {summary.importable.length} Soruyu Kaydet
+                {isUploading ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Upload className="w-3.5 h-3.5" />
+                )}
+                {isUploading
+                  ? 'Yükleniyor...'
+                  : `Kontrol Edilmiş Soruları Yükle (${summary.importable.length})`}
               </button>
             </div>
+          </div>
+
+          {/* Önizleme Filtre ve Sayfalama Çubuğu (Büyük dosyalar için hızlı gösterim) */}
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 pt-2"
+            style={{ borderTop: '1px solid var(--border-subtle)' }}
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ['all', `Tümü (${validatedRows.length})`],
+                  ['importable', `Yüklenecek (${summary.importable.length})`],
+                  [
+                    'warning',
+                    `Uyarı / Benzer (${validatedRows.filter((r) => r.errors.length === 0 && r.warnings.length > 0).length})`,
+                  ],
+                  ['error', `Hatalı (${summary.errorCount})`],
+                ] as const
+              ).map(([filterKey, label]) => (
+                <button
+                  key={filterKey}
+                  type="button"
+                  onClick={() => {
+                    setPreviewFilter(filterKey);
+                    setPreviewPage(1);
+                  }}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-medium whitespace-nowrap cursor-pointer"
+                  style={{
+                    backgroundColor:
+                      previewFilter === filterKey ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                    border: `1px solid ${previewFilter === filterKey ? 'var(--accent-primary)' : 'var(--border-subtle)'}`,
+                    color:
+                      previewFilter === filterKey ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {totalPreviewPages > 1 && (
+              <div className="flex items-center gap-2 text-[11px] font-mono-num">
+                <button
+                  type="button"
+                  disabled={safePreviewPage <= 1}
+                  onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
+                  className="px-2.5 py-1 rounded-md cursor-pointer disabled:opacity-40"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    border: '1px solid var(--border-strong)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  Önceki
+                </button>
+                <span style={{ color: 'var(--text-secondary)' }}>
+                  Sayfa {safePreviewPage} / {totalPreviewPages} ({filteredPreviewRows.length} satır)
+                </span>
+                <button
+                  type="button"
+                  disabled={safePreviewPage >= totalPreviewPages}
+                  onClick={() => setPreviewPage((p) => Math.min(totalPreviewPages, p + 1))}
+                  className="px-2.5 py-1 rounded-md cursor-pointer disabled:opacity-40"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    border: '1px solid var(--border-strong)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  Sonraki
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Yan Yana Benzerlik Karşılaştırma Paneli (%85–%99 KPSS İstisnası) */}
@@ -1200,7 +1729,7 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {validatedRows.map((row) => {
+                {pagedPreviewRows.map((row) => {
                   const hasHardError = row.errors.length > 0;
                   const isSkipped = row.userDecision === 'skip';
                   return (

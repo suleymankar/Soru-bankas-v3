@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -6,10 +6,12 @@ import {
   Cloud,
   Download,
   ExternalLink,
+  FileJson,
   FileSpreadsheet,
   RefreshCw,
   Search,
   Shield,
+  Upload,
   UserCog,
   Users,
 } from 'lucide-react';
@@ -17,6 +19,7 @@ import * as XLSX from 'xlsx';
 import { fileAdapter } from '../../adapters';
 import {
   fetchAdminCloudAnalytics,
+  pushAdminTelemetryBulk,
   updateCloudUserPermissions,
   type AdminCloudAnalyticsSnapshot,
   type AdminUserStatRow,
@@ -24,6 +27,13 @@ import {
 import { Modal } from '../../components/Modal';
 import { useApp } from '../../context/AppContext';
 import { calculateDynamicDifficulty, getCalibrationStatus } from '../../core/poolEngine';
+import {
+  applyTelemetryImport,
+  buildTelemetryJsonTemplate,
+  parseTelemetryJsonText,
+  type ParsedTelemetryImportResult,
+  type TelemetryImportMode,
+} from '../../core/telemetryImporter';
 import { formatCloudErrorMessage, isBootstrappedAdminEmail } from '../../firebase';
 import type { OptionKey, QuestionStatus, UserRole, UserTier } from '../../types';
 
@@ -61,8 +71,16 @@ function formatDateTR(iso?: string): string {
 export const AdminAnalyticsPanel: React.FC<{
   onEditQuestion: (questionId: string) => void;
 }> = ({ onEditQuestion }) => {
-  const { content, telemetry, preferences, firebaseUser, cloudRole, notify, appendAuditLog } =
-    useApp();
+  const {
+    content,
+    telemetry,
+    updateTelemetry,
+    preferences,
+    firebaseUser,
+    cloudRole,
+    notify,
+    appendAuditLog,
+  } = useApp();
 
   const [snapshot, setSnapshot] = useState<AdminCloudAnalyticsSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
@@ -80,6 +98,16 @@ export const AdminAnalyticsPanel: React.FC<{
   const [editTier, setEditTier] = useState<UserTier>('free');
   const [editStatus, setEditStatus] = useState<'active' | 'restricted'>('active');
   const [savingUserPerms, setSavingUserPerms] = useState(false);
+
+  // Soru istatistiği JSON içe aktarım modal state
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importRawJson, setImportRawJson] = useState('');
+  const [importFileName, setImportFileName] = useState<string | null>(null);
+  const [importParsed, setImportParsed] = useState<ParsedTelemetryImportResult | null>(null);
+  const [importMode, setImportMode] = useState<TelemetryImportMode>('replace_matched');
+  const [importIncludeUnmatched, setImportIncludeUnmatched] = useState(true);
+  const [importingTelemetry, setImportingTelemetry] = useState(false);
+  const telemetryFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Soru istatistiği filtreleri
   const [qSearch, setQSearch] = useState('');
@@ -472,6 +500,114 @@ export const AdminAnalyticsPanel: React.FC<{
     notify('Kullanıcı ve soru istatistikleri JSON olarak indirildi.', 'success');
   };
 
+  const openImportModal = () => {
+    setImportModalOpen(true);
+    setImportRawJson('');
+    setImportFileName(null);
+    setImportParsed(null);
+    setImportMode('replace_matched');
+    setImportIncludeUnmatched(true);
+  };
+
+  const handleSelectTelemetryJsonFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await fileAdapter.readTextFile(file);
+      setImportFileName(file.name);
+      setImportRawJson(text);
+      const parsed = parseTelemetryJsonText(text, content.questions, policy);
+      setImportParsed(parsed);
+    } catch {
+      notify('JSON dosyası okunamadı.', 'error');
+    } finally {
+      if (telemetryFileInputRef.current) telemetryFileInputRef.current.value = '';
+    }
+  };
+
+  const handleParsePastedTelemetryJson = () => {
+    setImportFileName(null);
+    const parsed = parseTelemetryJsonText(importRawJson, content.questions, policy);
+    setImportParsed(parsed);
+  };
+
+  const handleDownloadTelemetryTemplate = () => {
+    fileAdapter.downloadJson(
+      'AkademikPusula-Soru-Istatistikleri-Sablonu.json',
+      buildTelemetryJsonTemplate(content.questions),
+    );
+    notify('Örnek soru istatistikleri JSON şablonu indirildi.', 'info');
+  };
+
+  const handleApplyTelemetryImport = async () => {
+    if (!importParsed || importParsed.errors.length > 0 || importParsed.items.length === 0) return;
+
+    const { nextMap, changedRecords } = applyTelemetryImport({
+      existingMap: mergedTelemetryMap,
+      parsed: importParsed,
+      mode: importMode,
+      includeUnmatched: importIncludeUnmatched,
+      policy,
+    });
+
+    if (changedRecords.length === 0) {
+      notify(
+        'Uygulanacak eşleşen soru istatistiği bulunamadı. Bankada olmayan soru ID’lerini de dahil etme seçeneğini açabilirsiniz.',
+        'warning',
+      );
+      return;
+    }
+
+    setImportingTelemetry(true);
+    try {
+      updateTelemetry((prev) => ({
+        ...prev,
+        questionTelemetry: nextMap,
+        updatedAt: new Date().toISOString(),
+      }));
+
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              questionTelemetry: {
+                ...(prev.questionTelemetry ?? {}),
+                ...nextMap,
+              },
+            }
+          : prev,
+      );
+
+      let cloudSummary = 'yerel olarak kaydedildi';
+      if (isCloudAdmin) {
+        const res = await pushAdminTelemetryBulk(changedRecords);
+        cloudSummary = `${res.uploadedCount} soru istatistiği Firebase bulutuna yazıldı`;
+        void loadCloudAnalytics(true);
+      }
+
+      const modeLabel = importMode === 'accumulate' ? 'Kümülatif Birleştirme' : 'Yedek Üzerine Yazma';
+      appendAuditLog(
+        'ISTATISTIK_ICE_AKTAR',
+        `${changedRecords.length} soru`,
+        `${modeLabel} (${importFileName ?? 'JSON metni'}): ${cloudSummary}.`,
+      );
+      notify(
+        `${changedRecords.length} sorunun istatistiği içe aktarıldı (${cloudSummary}).`,
+        'success',
+      );
+      setImportModalOpen(false);
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'Buluta aktarım başarısız oldu.';
+      const friendly = formatCloudErrorMessage(rawMsg) ?? rawMsg;
+      notify(
+        `İstatistikler bu cihazda uygulandı ancak bulut kaydında sorun oluştu: ${friendly}`,
+        'warning',
+      );
+    } finally {
+      setImportingTelemetry(false);
+    }
+  };
+
   const solverRate =
     snapshot && snapshot.totalRegisteredUsers > 0
       ? Math.round((snapshot.activeSolversCount / snapshot.totalRegisteredUsers) * 100)
@@ -493,7 +629,7 @@ export const AdminAnalyticsPanel: React.FC<{
           </div>
           <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
             Siteye üye olan ve soru çözen kullanıcıları canlı olarak takip edin; tüm kullanıcı ve
-            soru istatistiklerini Excel veya JSON formatında indirin.
+            soru istatistiklerini Excel/JSON indirin veya JSON yedeğinden geri yükleyin.
           </p>
           {snapshot && (
             <div className="text-[11px] font-mono-num" style={{ color: 'var(--text-muted)' }}>
@@ -507,7 +643,7 @@ export const AdminAnalyticsPanel: React.FC<{
             type="button"
             onClick={() => void loadCloudAnalytics(true)}
             disabled={!isCloudAdmin || loading}
-            className="min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            className="min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
             style={{
               backgroundColor: 'var(--bg-elevated)',
               border: '1px solid var(--border-strong)',
@@ -520,8 +656,22 @@ export const AdminAnalyticsPanel: React.FC<{
 
           <button
             type="button"
+            onClick={openImportModal}
+            className="min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            style={{
+              backgroundColor: 'var(--accent-soft)',
+              border: '1px solid var(--accent-primary)',
+              color: 'var(--accent-primary)',
+            }}
+          >
+            <Upload className="w-3.5 h-3.5" />
+            JSON İçe Aktar
+          </button>
+
+          <button
+            type="button"
             onClick={handleExportExcel}
-            className="min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            className="min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             style={{
               backgroundColor: 'var(--accent-primary)',
               color: 'var(--accent-contrast)',
@@ -534,7 +684,7 @@ export const AdminAnalyticsPanel: React.FC<{
           <button
             type="button"
             onClick={handleExportJson}
-            className="min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            className="min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             style={{
               backgroundColor: 'var(--bg-elevated)',
               border: '1px solid var(--border-subtle)',
@@ -1435,6 +1585,398 @@ export const AdminAnalyticsPanel: React.FC<{
             </div>
           );
         })()}
+      </Modal>
+
+      {/* Soru İstatistikleri JSON İçe Aktarma Modalı */}
+      <Modal
+        open={importModalOpen}
+        onClose={() => {
+          if (!importingTelemetry) setImportModalOpen(false);
+        }}
+        title="Soru İstatistiklerini JSON ile İçe Aktar"
+        footer={
+          <>
+            <button
+              type="button"
+              disabled={importingTelemetry}
+              onClick={() => setImportModalOpen(false)}
+              className="min-h-[40px] px-4 py-2 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                border: '1px solid var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              İptal
+            </button>
+            <button
+              type="button"
+              disabled={
+                importingTelemetry ||
+                !importParsed ||
+                importParsed.errors.length > 0 ||
+                importParsed.items.length === 0
+              }
+              onClick={() => void handleApplyTelemetryImport()}
+              className="min-h-[40px] px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+              style={{
+                backgroundColor: 'var(--accent-primary)',
+                color: 'var(--accent-contrast)',
+              }}
+            >
+              <Upload className="w-3.5 h-3.5" />
+              {importingTelemetry
+                ? 'Aktarılıyor...'
+                : isCloudAdmin
+                  ? 'İstatistikleri Uygula ve Buluta Kaydet'
+                  : 'İstatistikleri Yerel Olarak Uygula'}
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+            Önceki projeden indirdiğiniz{' '}
+            <strong style={{ color: 'var(--text-primary)' }}>
+              AkademikPusula-Istatistik-Raporu.json
+            </strong>{' '}
+            dosyasını, telemetri yedeğini veya özel soru istatistik JSON’unu seçerek ya da
+            yapıştırarak bu projeye aktarabilirsiniz.
+          </p>
+
+          {/* Dosya Seç ve Şablon İndir */}
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={telemetryFileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => void handleSelectTelemetryJsonFile(e)}
+            />
+            <button
+              type="button"
+              onClick={() => telemetryFileInputRef.current?.click()}
+              className="min-h-[38px] px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                border: '1px solid var(--accent-primary)',
+                color: 'var(--accent-primary)',
+              }}
+            >
+              <FileJson className="w-3.5 h-3.5" />
+              JSON Dosyası Seç
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDownloadTelemetryTemplate}
+              className="min-h-[38px] px-3 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                border: '1px solid var(--border-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <Download className="w-3.5 h-3.5" />
+              Örnek Şablon İndir
+            </button>
+
+            {importFileName && (
+              <span className="text-xs font-mono-num truncate" style={{ color: 'var(--text-muted)' }}>
+                Dosya: {importFileName}
+              </span>
+            )}
+          </div>
+
+          {/* Doğrudan JSON Yapıştırma Alanı */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="ap-telemetry-json-paste"
+                className="text-xs font-semibold"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                veya JSON İçeriğini Yapıştırın
+              </label>
+              <button
+                type="button"
+                disabled={!importRawJson.trim()}
+                onClick={handleParsePastedTelemetryJson}
+                className="min-h-[30px] px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  border: '1px solid var(--border-strong)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                JSON’u Çözümle
+              </button>
+            </div>
+            <textarea
+              id="ap-telemetry-json-paste"
+              rows={5}
+              value={importRawJson}
+              onChange={(e) => setImportRawJson(e.target.value)}
+              placeholder='{"questions": [{"questionId": "mikro-0001", "attempts": 25, "correctCount": 19, "wrongCount": 6, "optionDistribution": {"A":2,"B":19,"C":2,"D":1,"E":1}, "hintUsedCount": 3, "avgTimeSeconds": 42}]}'
+              className="w-full p-3 rounded-lg text-xs font-mono leading-relaxed"
+              style={{
+                backgroundColor: 'var(--bg-input)',
+                border: '1px solid var(--border-strong)',
+                color: 'var(--text-primary)',
+              }}
+            />
+          </div>
+
+          {/* Çözümleme Sonucu ve Önizleme */}
+          {importParsed && (
+            <div className="space-y-3">
+              {importParsed.errors.length > 0 ? (
+                <div
+                  className="rounded-lg p-3 text-xs space-y-1"
+                  style={{
+                    backgroundColor: 'var(--status-error-bg)',
+                    border: '1px solid var(--status-error-border)',
+                    color: 'var(--status-error-text)',
+                  }}
+                >
+                  {importParsed.errors.map((err, i) => (
+                    <div key={i}>{err}</div>
+                  ))}
+                </div>
+              ) : (
+                <>
+                  <div
+                    className="rounded-lg p-3.5 space-y-2 text-xs"
+                    style={{
+                      backgroundColor: 'var(--status-success-bg)',
+                      border: '1px solid var(--status-success-border)',
+                      color: 'var(--status-success-text)',
+                    }}
+                  >
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>
+                        {importParsed.items.length} sorunun istatistiği başarıyla çözümlendi
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-num">
+                      <span>Eşleşen: {importParsed.matchedCount}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Bankada Olmayan: {importParsed.unmatchedCount}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Toplam Çözüm: {importParsed.totalAttemptsInFile}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        Doğruluk: %
+                        {importParsed.totalAttemptsInFile > 0
+                          ? Math.round(
+                              (importParsed.totalCorrectInFile / importParsed.totalAttemptsInFile) *
+                                100,
+                            )
+                          : 0}
+                      </span>
+                    </div>
+                  </div>
+
+                  {importParsed.warnings.length > 0 && (
+                    <div
+                      className="rounded-lg p-3 text-xs space-y-1"
+                      style={{
+                        backgroundColor: 'var(--status-warn-bg)',
+                        border: '1px solid var(--status-warn-border)',
+                        color: 'var(--status-warn-text)',
+                      }}
+                    >
+                      {importParsed.warnings.map((w, i) => (
+                        <div key={i}>{w}</div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Birleştirme Modu */}
+                  <div className="space-y-2">
+                    <div
+                      className="text-xs font-semibold"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      Aktarım Yöntemi
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setImportMode('replace_matched')}
+                        className="p-3 rounded-lg text-left cursor-pointer transition-colors space-y-0.5"
+                        style={{
+                          backgroundColor:
+                            importMode === 'replace_matched'
+                              ? 'var(--accent-soft)'
+                              : 'var(--bg-elevated)',
+                          border: `1px solid ${
+                            importMode === 'replace_matched'
+                              ? 'var(--accent-primary)'
+                              : 'var(--border-subtle)'
+                          }`,
+                        }}
+                      >
+                        <div
+                          className="text-xs font-semibold"
+                          style={{
+                            color:
+                              importMode === 'replace_matched'
+                                ? 'var(--accent-primary)'
+                                : 'var(--text-primary)',
+                          }}
+                        >
+                          Yedekteki Değerleri Uygula
+                        </div>
+                        <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                          JSON’daki soruların istatistiklerini doğrudan yükler; diğer sorular korunur.
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setImportMode('accumulate')}
+                        className="p-3 rounded-lg text-left cursor-pointer transition-colors space-y-0.5"
+                        style={{
+                          backgroundColor:
+                            importMode === 'accumulate'
+                              ? 'var(--accent-soft)'
+                              : 'var(--bg-elevated)',
+                          border: `1px solid ${
+                            importMode === 'accumulate'
+                              ? 'var(--accent-primary)'
+                              : 'var(--border-subtle)'
+                          }`,
+                        }}
+                      >
+                        <div
+                          className="text-xs font-semibold"
+                          style={{
+                            color:
+                              importMode === 'accumulate'
+                                ? 'var(--accent-primary)'
+                                : 'var(--text-primary)',
+                          }}
+                        >
+                          Mevcut İstatistiklerle Topla
+                        </div>
+                        <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                          Eski yedekteki çözümleri bu projedeki mevcut çözümlerin üstüne ekler.
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+
+                  {importParsed.unmatchedCount > 0 && (
+                    <label className="flex items-start gap-2 text-xs cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={importIncludeUnmatched}
+                        onChange={(e) => setImportIncludeUnmatched(e.target.checked)}
+                        className="mt-0.5"
+                      />
+                      <span style={{ color: 'var(--text-secondary)' }}>
+                        Mevcut soru bankasında henüz bulunmayan{' '}
+                        <strong className="font-mono-num" style={{ color: 'var(--text-primary)' }}>
+                          {importParsed.unmatchedCount}
+                        </strong>{' '}
+                        soru ID’sinin istatistiğini de kaydet (soruları sonradan yüklediğinizde
+                        otomatik eşleşir).
+                      </span>
+                    </label>
+                  )}
+
+                  {/* İlk 6 Kayıt Önizleme Tablosu */}
+                  <div
+                    className="rounded-lg overflow-hidden"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-[11px] text-left border-collapse">
+                        <thead>
+                          <tr
+                            style={{
+                              borderBottom: '1px solid var(--border-subtle)',
+                              color: 'var(--text-muted)',
+                            }}
+                          >
+                            <th className="py-2 px-2.5 font-semibold">Soru ID</th>
+                            <th className="py-2 px-2.5 font-semibold text-right">Çözüm</th>
+                            <th className="py-2 px-2.5 font-semibold text-right">Doğru</th>
+                            <th className="py-2 px-2.5 font-semibold text-right">Yanlış</th>
+                            <th className="py-2 px-2.5 font-semibold text-right">Ort. Süre</th>
+                            <th className="py-2 px-2.5 font-semibold text-right">Eşleşme</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {importParsed.items.slice(0, 6).map(({ record, matchedInBank }) => (
+                            <tr
+                              key={record.questionId}
+                              style={{ borderBottom: '1px solid var(--border-subtle)' }}
+                            >
+                              <td
+                                className="py-1.5 px-2.5 font-mono-num font-medium"
+                                style={{ color: 'var(--text-primary)' }}
+                              >
+                                {record.questionId}
+                              </td>
+                              <td
+                                className="py-1.5 px-2.5 font-mono-num text-right"
+                                style={{ color: 'var(--text-primary)' }}
+                              >
+                                {record.totalAttempts}
+                              </td>
+                              <td
+                                className="py-1.5 px-2.5 font-mono-num text-right"
+                                style={{ color: 'var(--status-success-text)' }}
+                              >
+                                {record.correctCount}
+                              </td>
+                              <td
+                                className="py-1.5 px-2.5 font-mono-num text-right"
+                                style={{ color: 'var(--status-error-text)' }}
+                              >
+                                {record.wrongCount}
+                              </td>
+                              <td
+                                className="py-1.5 px-2.5 font-mono-num text-right"
+                                style={{ color: 'var(--text-secondary)' }}
+                              >
+                                {record.avgTimeSeconds} sn
+                              </td>
+                              <td
+                                className="py-1.5 px-2.5 text-right"
+                                style={{
+                                  color: matchedInBank
+                                    ? 'var(--status-success-text)'
+                                    : 'var(--status-warn-text)',
+                                }}
+                              >
+                                {matchedInBank ? 'Bankada Var' : 'ID Bekliyor'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                    {importParsed.items.length > 6 && (
+                      <div
+                        className="px-2.5 py-1.5 text-[11px] font-mono-num"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        + {importParsed.items.length - 6} soru kaydı daha...
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </div>
       </Modal>
     </div>
   );

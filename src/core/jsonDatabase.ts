@@ -13,7 +13,11 @@ import type {
   TopicDefinition,
   TopicSummary,
 } from '../types';
-import { generateNextQuestionId, normalizeTurkishText } from './duplicateGuard';
+import {
+  computeContentFingerprint,
+  generateNextQuestionId,
+  normalizeTurkishText,
+} from './duplicateGuard';
 import {
   ensureOtherTaxonomyForSubjects,
   getOtherSubtopicId,
@@ -37,29 +41,30 @@ export interface ParsedJsonDatabasePackage {
   warnings: string[];
   newQuestionsCount: number;
   updatedQuestionsCount: number;
+  skippedQuestionsCount: number;
 }
 
 const VALID_OPTIONS: OptionKey[] = ['A', 'B', 'C', 'D', 'E'];
 
 function normalizeDifficulty(val: unknown): DifficultyLevel {
-  if (val === 'easy' || val === 'medium' || val === 'hard') return val;
+  const norm = normalizeTurkishText(String(val ?? ''));
+  if (norm === 'easy' || norm === 'kolay') return 'easy';
+  if (norm === 'hard' || norm === 'zor') return 'hard';
   return 'medium';
 }
 
 function normalizeCognitive(val: unknown): CognitiveLevel {
-  if (
-    val === 'knowledge' ||
-    val === 'comprehension' ||
-    val === 'application' ||
-    val === 'analysis'
-  ) {
-    return val;
-  }
+  const norm = normalizeTurkishText(String(val ?? ''));
+  if (norm === 'knowledge' || norm === 'bilgi') return 'knowledge';
+  if (norm === 'application' || norm === 'uygulama') return 'application';
+  if (norm === 'analysis' || norm === 'analiz') return 'analysis';
   return 'comprehension';
 }
 
 function normalizeStatus(val: unknown): QuestionStatus {
-  if (val === 'active' || val === 'flagged' || val === 'retired') return val;
+  const norm = normalizeTurkishText(String(val ?? ''));
+  if (norm === 'flagged' || norm === 'askida') return 'flagged';
+  if (norm === 'retired' || norm === 'emekli') return 'retired';
   return 'active';
 }
 
@@ -72,7 +77,10 @@ function normalizeCorrectOption(val: unknown): OptionKey {
 function normalizeQuestionItem(
   raw: Record<string, unknown>,
   existingQuestions: Question[],
+  existingById: Map<string, Question>,
+  existingByFingerprint: Map<string, Question[]>,
   reservedIds: Set<string>,
+  batchFingerprints: Set<string>,
   defaultSubjectId: string,
   defaultTopicId: string,
   warnings: string[],
@@ -98,17 +106,56 @@ function normalizeQuestionItem(
     return null;
   }
 
-  const subjectId = String(raw.subjectId ?? defaultSubjectId).trim() || defaultSubjectId;
-  const topicId = String(raw.topicId ?? defaultTopicId).trim() || defaultTopicId;
+  const fp = computeContentFingerprint(stem, options);
+  if (batchFingerprints.has(fp)) {
+    warnings.push(`Soru #${index + 1}: Paket içinde mükerrer soru olduğu için atlandı.`);
+    return null;
+  }
 
-  let id = String(raw.id ?? '').trim().toLowerCase();
-  if (!/^[a-z0-9-]+-[0-9]{4,}$/.test(id)) {
+  const rawId = String(raw.id ?? '').trim().toLowerCase();
+  const hasValidRawId = /^[a-z0-9-]+-[0-9]{4,}$/.test(rawId) || existingById.has(rawId);
+  let id = hasValidRawId ? rawId : '';
+  let existingMatch = id ? existingById.get(id) : undefined;
+
+  if (!id) {
+    const candidates = existingByFingerprint.get(fp);
+    if (candidates && candidates.length > 0) {
+      const candidate = candidates.find((q) => q.status !== 'retired') ?? candidates[0];
+      if (!reservedIds.has(candidate.id)) {
+        const incomingStatus = raw.status !== undefined ? normalizeStatus(raw.status) : undefined;
+        if (candidate.status === 'retired' && incomingStatus !== 'retired') {
+          warnings.push(
+            `Soru #${index + 1}: Emekli (retired) soru "${candidate.id}" ile birebir eşleştiği için atlandı.`,
+          );
+          return null;
+        }
+        id = candidate.id;
+        existingMatch = candidate;
+      }
+    }
+  }
+
+  const subjectId =
+    (typeof raw.subjectId === 'string' && raw.subjectId.trim()) ||
+    existingMatch?.subjectId ||
+    defaultSubjectId;
+  const topicId =
+    (typeof raw.topicId === 'string' && raw.topicId.trim()) ||
+    existingMatch?.topicId ||
+    defaultTopicId;
+
+  if (!id) {
     id = generateNextQuestionId(subjectId, existingQuestions, reservedIds);
     warnings.push(`Soru #${index + 1}: Geçerli ID bulunamadı, otomatik ID (${id}) atandı.`);
   }
+  if (reservedIds.has(id)) {
+    warnings.push(`Soru #${index + 1}: Mükerrer ID (${id}) olduğu için atlandı.`);
+    return null;
+  }
   reservedIds.add(id);
+  batchFingerprints.add(fp);
 
-  let svgChart: string | undefined;
+  let svgChart: string | undefined = existingMatch?.svgChart;
   if (typeof raw.svgChart === 'string' && raw.svgChart.trim().length > 0) {
     const audit = auditSvgMarkup(raw.svgChart);
     if (!audit.valid) {
@@ -119,27 +166,46 @@ function normalizeQuestionItem(
   }
 
   const rawDist = (raw.distractorAnalysis as Record<string, unknown> | undefined) ?? {};
-  const distractorAnalysis: Partial<Record<OptionKey, string>> = {};
+  const distractorAnalysis: Partial<Record<OptionKey, string>> = {
+    ...(existingMatch?.distractorAnalysis ?? {}),
+  };
   for (const k of VALID_OPTIONS) {
-    if (typeof rawDist[k] === 'string' && rawDist[k].trim()) {
-      distractorAnalysis[k] = rawDist[k].trim();
+    const flatVal = raw[`distractor${k}`];
+    const distVal = typeof rawDist[k] === 'string' ? rawDist[k] : typeof flatVal === 'string' ? flatVal : undefined;
+    if (distVal && distVal.trim()) {
+      distractorAnalysis[k] = distVal.trim();
     }
   }
 
   const examTags = Array.isArray(raw.examTags)
     ? raw.examTags.map((t) => String(t).trim().toLowerCase()).filter(Boolean)
-    : typeof raw.examTags === 'string'
+    : typeof raw.examTags === 'string' && raw.examTags.trim().length > 0
       ? raw.examTags
           .split(/[,;]/)
           .map((t) => t.trim().toLowerCase())
           .filter(Boolean)
-      : ['kpss-a'];
+      : existingMatch?.examTags ?? ['kpss-a'];
 
   const now = new Date().toISOString();
+  const rawSub = typeof raw.subtopicId === 'string' ? raw.subtopicId.trim() : '';
   const subtopicId =
-    typeof raw.subtopicId === 'string' && raw.subtopicId.trim().length > 0
-      ? raw.subtopicId.trim()
-      : undefined;
+    typeof raw.subtopicId === 'string'
+      ? rawSub === '-'
+        ? undefined
+        : rawSub.length > 0
+          ? rawSub
+          : existingMatch?.subtopicId
+      : existingMatch?.subtopicId;
+
+  const hint =
+    typeof raw.hint === 'string' && raw.hint.trim().length > 0
+      ? raw.hint.trim()
+      : existingMatch?.hint ?? '';
+  const solution =
+    typeof raw.solution === 'string' && raw.solution.trim().length > 0
+      ? raw.solution.trim()
+      : existingMatch?.solution ?? '';
+
   return {
     id,
     subjectId,
@@ -147,18 +213,33 @@ function normalizeQuestionItem(
     subtopicId,
     examTags: examTags.length > 0 ? examTags : ['kpss-a'],
     questionType: 'multiple_choice',
-    status: normalizeStatus(raw.status),
+    status:
+      raw.status !== undefined && String(raw.status).trim() !== ''
+        ? normalizeStatus(raw.status)
+        : existingMatch?.status ?? 'active',
     stem,
     svgChart,
     options,
-    correctOption: normalizeCorrectOption(raw.correctOption),
-    hint: String(raw.hint ?? ''),
-    solution: String(raw.solution ?? ''),
+    correctOption:
+      raw.correctOption !== undefined && String(raw.correctOption).trim() !== ''
+        ? normalizeCorrectOption(raw.correctOption)
+        : existingMatch?.correctOption ?? 'A',
+    hint,
+    solution,
     distractorAnalysis,
-    initialDifficulty: normalizeDifficulty(raw.initialDifficulty),
-    cognitiveLevel: normalizeCognitive(raw.cognitiveLevel),
+    initialDifficulty:
+      raw.initialDifficulty !== undefined && String(raw.initialDifficulty).trim() !== ''
+        ? normalizeDifficulty(raw.initialDifficulty)
+        : existingMatch?.initialDifficulty ?? 'medium',
+    cognitiveLevel:
+      raw.cognitiveLevel !== undefined && String(raw.cognitiveLevel).trim() !== ''
+        ? normalizeCognitive(raw.cognitiveLevel)
+        : existingMatch?.cognitiveLevel ?? 'comprehension',
     batchId: typeof raw.batchId === 'string' ? raw.batchId : undefined,
-    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : now,
+    createdAt:
+      typeof raw.createdAt === 'string'
+        ? raw.createdAt
+        : existingMatch?.createdAt ?? now,
     updatedAt: now,
   };
 }
@@ -186,7 +267,19 @@ export function parseJsonDatabaseText(
   const warnings: string[] = [];
   const obj = parsed as Record<string, unknown>;
   const existingIds = new Set(currentContent.questions.map((q) => q.id));
+  const existingById = new Map(currentContent.questions.map((q) => [q.id, q]));
+  const existingByFingerprint = new Map<string, Question[]>();
+  for (const q of currentContent.questions) {
+    const fp = computeContentFingerprint(q.stem, q.options);
+    const bucket = existingByFingerprint.get(fp);
+    if (bucket) {
+      bucket.push(q);
+    } else {
+      existingByFingerprint.set(fp, [q]);
+    }
+  }
   const reservedIds = new Set<string>();
+  const batchFingerprints = new Set<string>();
 
   const defaultSubjectId = currentContent.subjects[0]?.id ?? 'mikro';
   const defaultTopicId = currentContent.topics[0]?.id ?? 'mikro-u1';
@@ -216,22 +309,33 @@ export function parseJsonDatabaseText(
   }
 
   const questions: Question[] = [];
+  let skippedQuestionsCount = 0;
   for (let i = 0; i < rawQuestions.length; i++) {
     const item = rawQuestions[i];
-    if (!item || typeof item !== 'object') continue;
+    if (!item || typeof item !== 'object') {
+      skippedQuestionsCount++;
+      continue;
+    }
     const normalized = normalizeQuestionItem(
       item as Record<string, unknown>,
       currentContent.questions,
+      existingById,
+      existingByFingerprint,
       reservedIds,
+      batchFingerprints,
       defaultSubjectId,
       defaultTopicId,
       warnings,
       i,
     );
-    if (normalized) questions.push(normalized);
+    if (normalized) {
+      questions.push(normalized);
+    } else {
+      skippedQuestionsCount++;
+    }
   }
 
-  if (questions.length === 0 && !contentObj) {
+  if (questions.length === 0 && skippedQuestionsCount === 0 && !contentObj) {
     throw new Error('JSON dosyasında içe aktarılabilecek geçerli soru bulunamadı.');
   }
 
@@ -264,6 +368,7 @@ export function parseJsonDatabaseText(
     warnings,
     newQuestionsCount,
     updatedQuestionsCount,
+    skippedQuestionsCount,
   };
 }
 

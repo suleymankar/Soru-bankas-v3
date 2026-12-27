@@ -9,6 +9,7 @@ import type {
   QuestionStatus,
 } from '../types';
 import {
+  computeContentFingerprint,
   DuplicateGuardIndex,
   normalizeTurkishText,
 } from './duplicateGuard';
@@ -494,7 +495,19 @@ function createValidationRunner(params: ImportValidationParams) {
       ? topicsById.get(lockedTopicId)
       : undefined;
 
+  const existingByFingerprint = new Map<string, Question[]>();
+  for (const q of content.questions) {
+    const fp = computeContentFingerprint(q.stem, q.options);
+    const bucket = existingByFingerprint.get(fp);
+    if (bucket) {
+      bucket.push(q);
+    } else {
+      existingByFingerprint.set(fp, [q]);
+    }
+  }
+
   const seenRawIdsInFile = new Set<string>();
+  const upsertTargetRowById = new Map<string, number>();
   const reservedIds = new Set<string>();
   const duplicateIndex = new DuplicateGuardIndex();
   const idAllocator = new FastQuestionIdAllocator(content.questions);
@@ -538,10 +551,11 @@ function createValidationRunner(params: ImportValidationParams) {
     );
 
     if (isMappingOnlyRow && existingForRawId) {
-      if (seenRawIdsInFile.has(rawId)) {
+      if (seenRawIdsInFile.has(rawId) || upsertTargetRowById.has(rawId)) {
         errors.push(`Dosya içinde mükerrer ID tespit edildi: "${rawId}".`);
       } else {
         seenRawIdsInFile.add(rawId);
+        upsertTargetRowById.set(rawId, rowNumber);
       }
 
       if (existingForRawId.status === 'retired') {
@@ -616,6 +630,7 @@ function createValidationRunner(params: ImportValidationParams) {
         rawId,
         assignedId: rawId,
         mode: 'upsert',
+        matchedBy: 'id',
         isSubtopicMappingOnly: true,
         severity,
         errors,
@@ -639,8 +654,57 @@ function createValidationRunner(params: ImportValidationParams) {
       };
     }
 
-    // Müfredat Baskın Çözümleme
-    const matchedTopicFromRaw = !lockedTopicObj ? findTopic(rawTopicId) : lockedTopicObj;
+    // Eşleştirme Önceliği (Upsert Modu): 1) id doluysa id ile, 2) id boşsa normalize stem + şık parmak izi ile
+    let mode: 'insert' | 'upsert' = 'insert';
+    let matchedExisting: Question | undefined;
+    let matchedBy: 'id' | 'content' | undefined;
+    let duplicateUpsertTargetRow: number | undefined;
+    let duplicateUpsertTargetId: string | undefined;
+    let assignedId = '';
+
+    if (rawId !== '') {
+      if (seenRawIdsInFile.has(rawId) || upsertTargetRowById.has(rawId)) {
+        errors.push(`Dosya içinde mükerrer ID tespit edildi: "${rawId}".`);
+      } else {
+        seenRawIdsInFile.add(rawId);
+      }
+
+      if (existingForRawId) {
+        if (upsertMode) {
+          mode = 'upsert';
+          matchedExisting = existingForRawId;
+          matchedBy = 'id';
+          assignedId = rawId;
+          upsertTargetRowById.set(rawId, rowNumber);
+        } else {
+          errors.push(
+            `"${rawId}" ID'si havuzda zaten mevcut. Güncellemek için "Mevcut soruları güncelle (Upsert)" modunu açın veya ID sütununu boş bırakın.`,
+          );
+        }
+      }
+    } else if (upsertMode && stem !== '') {
+      const fp = computeContentFingerprint(stem, options);
+      const candidates = existingByFingerprint.get(fp);
+      if (candidates && candidates.length > 0) {
+        const candidate = candidates.find((q) => q.status !== 'retired') ?? candidates[0];
+        const prevRow = upsertTargetRowById.get(candidate.id);
+        if (prevRow !== undefined || seenRawIdsInFile.has(candidate.id)) {
+          duplicateUpsertTargetRow = prevRow ?? rowNumber;
+          duplicateUpsertTargetId = candidate.id;
+        } else {
+          mode = 'upsert';
+          matchedExisting = candidate;
+          matchedBy = 'content';
+          assignedId = candidate.id;
+          upsertTargetRowById.set(candidate.id, rowNumber);
+        }
+      }
+    }
+
+    // Müfredat Baskın Çözümleme (Upsert'te boş bırakılan ünite/alt konu mevcut değerini korur)
+    const effectiveRawTopicId =
+      rawTopicId !== '' ? rawTopicId : matchedExisting ? matchedExisting.topicId : '';
+    const matchedTopicFromRaw = !lockedTopicObj ? findTopic(effectiveRawTopicId) : lockedTopicObj;
     const matchedSubtopicFromRaw = lockedSubObj
       ? lockedSubObj
       : rawSubtopicId !== '' && !isClearSubtopicToken
@@ -658,19 +722,58 @@ function createValidationRunner(params: ImportValidationParams) {
       lockedTopicObj?.subjectId ||
       matchedSubtopicFromRaw?.subjectId ||
       effectiveMatchedTopic?.subjectId ||
-      (validSubjectIds.has(rawSubjectId) ? rawSubjectId : defaultSubjectId);
+      (validSubjectIds.has(rawSubjectId)
+        ? rawSubjectId
+        : matchedExisting?.subjectId || defaultSubjectId);
 
     const subjectId = safeSubjectId;
-    const topicId = effectiveMatchedTopic?.id ?? rawTopicId;
 
     const correctOpt = cleanCorrectOption(String(rawRow.correctOption ?? ''));
     const hint = String(rawRow.hint ?? '').trim();
     const solution = String(rawRow.solution ?? '').trim();
     const svgChart = String(rawRow.svgChart ?? '').trim();
-    const examTags = parseExamTags(String(rawRow.examTags ?? ''));
-    const initialDifficulty = normalizeDifficulty(String(rawRow.initialDifficulty ?? ''));
-    const cognitiveLevel = normalizeCognitive(String(rawRow.cognitiveLevel ?? ''));
-    const status = normalizeStatus(String(rawRow.status ?? ''));
+    const rawExamTags = String(rawRow.examTags ?? '').trim();
+    const rawDifficulty = String(rawRow.initialDifficulty ?? '').trim();
+    const rawCognitive = String(rawRow.cognitiveLevel ?? '').trim();
+    const rawStatus = String(rawRow.status ?? '').trim();
+
+    const examTags =
+      rawExamTags !== ''
+        ? parseExamTags(rawExamTags)
+        : matchedExisting
+          ? matchedExisting.examTags
+          : ['kpss-a'];
+    const initialDifficulty =
+      rawDifficulty !== ''
+        ? normalizeDifficulty(rawDifficulty)
+        : matchedExisting
+          ? matchedExisting.initialDifficulty
+          : 'medium';
+    const cognitiveLevel =
+      rawCognitive !== ''
+        ? normalizeCognitive(rawCognitive)
+        : matchedExisting
+          ? matchedExisting.cognitiveLevel
+          : 'comprehension';
+    const status =
+      rawStatus !== ''
+        ? normalizeStatus(rawStatus)
+        : matchedExisting
+          ? matchedExisting.status
+          : 'active';
+
+    const effectiveHint =
+      hint !== ''
+        ? hint
+        : matchedExisting
+          ? matchedExisting.hint
+          : 'Sorudaki temel iktisadi tanımı ve formül ilişkisini hatırlayın.';
+    const effectiveSolution =
+      solution !== ''
+        ? solution
+        : matchedExisting
+          ? matchedExisting.solution
+          : 'Doğru seçenek akademik kaynaklara göre belirlenmiştir.';
 
     // 1. Zorunlu alan kontrolleri ("0" boş sayılmaz -> val === '')
     if (stem === '') errors.push('Soru kökü (stem) boş olamaz.');
@@ -686,62 +789,33 @@ function createValidationRunner(params: ImportValidationParams) {
     if (!correctOpt) {
       errors.push('Doğru şık A, B, C, D veya E olmalıdır.');
     }
-    if (solution === '') {
+    if (solution === '' && (!matchedExisting || matchedExisting.solution.trim() === '')) {
       warnings.push('Çözüm açıklaması boş; öğrenci geri bildirimi için doldurulması önerilir.');
     }
 
-    // 2. Dosya içi mükerrer ID ve retired ID koruma
-    let mode: 'insert' | 'upsert' = 'insert';
-    let assignedId = '';
-    let changedFields: string[] | undefined;
+    // 2. Retired soru koruma ve yeni ID format kontrolü
+    if (matchedExisting) {
+      if (matchedExisting.status === 'retired') {
+        const explicitlyPreservingRetired = rawStatus !== '' && status === 'retired';
+        const coreContentChanged =
+          stem !== matchedExisting.stem ||
+          (correctOpt ?? matchedExisting.correctOption) !== matchedExisting.correctOption ||
+          OPTION_KEYS.some((k) => options[k] !== matchedExisting.options[k]);
 
-    if (rawId !== '') {
-      if (seenRawIdsInFile.has(rawId)) {
-        errors.push(`Dosya içinde mükerrer ID tespit edildi: "${rawId}".`);
-      } else {
-        seenRawIdsInFile.add(rawId);
+        if (!explicitlyPreservingRetired || coreContentChanged) {
+          errors.push(
+            `Emekli (retired) soru ID'si ("${matchedExisting.id}") üzerine yazma kesinlikle yasaktır.`,
+          );
+        }
       }
-
-      const existing = existingForRawId;
-      if (existing) {
-        if (existing.status === 'retired') {
-          errors.push(
-            `Emekli (retired) soru ID'si ("${rawId}") üzerine yazma kesinlikle yasaktır.`,
-          );
-        } else if (upsertMode) {
-          mode = 'upsert';
-          assignedId = rawId;
-          changedFields = computeChangedFields(existing, {
-            subjectId,
-            topicId,
-            subtopicId: isClearSubtopicToken
-              ? ''
-              : matchedSubtopicFromRaw?.id || rawSubtopicId || existing.subtopicId,
-            examTags,
-            stem,
-            options,
-            correctOption: correctOpt ?? existing.correctOption,
-            hint,
-            solution,
-            initialDifficulty,
-            cognitiveLevel,
-            status,
-            svgChart: svgChart || undefined,
-          });
-        } else {
-          errors.push(
-            `"${rawId}" ID'si havuzda zaten mevcut. Güncellemek için "Mevcutları Güncelle (Upsert)" modunu açın veya ID sütununu boş bırakın.`,
-          );
-        }
+    } else if (rawId !== '' && !existingForRawId) {
+      const expectedPattern = new RegExp(`^${subjectId}-\\d{4,}$`);
+      if (expectedPattern.test(rawId) && !reservedIds.has(rawId)) {
+        assignedId = rawId;
       } else {
-        const expectedPattern = new RegExp(`^${subjectId}-\\d{4,}$`);
-        if (expectedPattern.test(rawId) && !reservedIds.has(rawId)) {
-          assignedId = rawId;
-        } else {
-          warnings.push(
-            `ID üretme yetkisi uygulamada olduğu için "${rawId}" yerine sıradaki güvenli ID otomatik atanacak.`,
-          );
-        }
+        warnings.push(
+          `ID üretme yetkisi uygulamada olduğu için "${rawId}" yerine sıradaki güvenli ID otomatik atanacak.`,
+        );
       }
     }
 
@@ -778,6 +852,8 @@ function createValidationRunner(params: ImportValidationParams) {
             `${otherReason} → Otomatik "Diğer" başlığına kaydedilecek (isterseniz sağdan eşleyebilirsiniz).`,
           );
         }
+      } else if (matchedExisting && matchedExisting.topicId === lockedTopicObj.id) {
+        resolvedSubtopicId = matchedExisting.subtopicId;
       } else if (
         requireSubtopic &&
         (canonicalSubtopicCountByTopic.get(lockedTopicObj.id) ?? 0) > 0
@@ -793,14 +869,19 @@ function createValidationRunner(params: ImportValidationParams) {
       }
     } else {
       if (!effectiveMatchedTopic) {
-        orphanTopic = { subjectId, topicId: rawTopicId || 'belirsiz-unite' };
-        routedToOther = true;
-        otherReason = `Ünite kodu "${rawTopicId || '(boş)'}" müfredatta bulunamadı`;
-        resolvedTopicId = getOtherTopicId(subjectId);
-        resolvedSubtopicId = getOtherSubtopicId(subjectId);
-        warnings.push(
-          `${otherReason} → Müfredat değişmez; soru otomatik "Diğer" başlığına kaydedilecek.`,
-        );
+        if (matchedExisting && rawTopicId === '') {
+          resolvedTopicId = matchedExisting.topicId;
+          resolvedSubtopicId = isClearSubtopicToken ? '' : matchedExisting.subtopicId;
+        } else {
+          orphanTopic = { subjectId, topicId: rawTopicId || 'belirsiz-unite' };
+          routedToOther = true;
+          otherReason = `Ünite kodu "${rawTopicId || '(boş)'}" müfredatta bulunamadı`;
+          resolvedTopicId = getOtherTopicId(subjectId);
+          resolvedSubtopicId = getOtherSubtopicId(subjectId);
+          warnings.push(
+            `${otherReason} → Müfredat değişmez; soru otomatik "Diğer" başlığına kaydedilecek.`,
+          );
+        }
       } else {
         resolvedTopicId = effectiveMatchedTopic.id;
         if (isClearSubtopicToken) {
@@ -826,6 +907,9 @@ function createValidationRunner(params: ImportValidationParams) {
               `${otherReason} → Müfredat değişmez; soru otomatik "Diğer" başlığına kaydedilecek.`,
             );
           }
+        } else if (matchedExisting && effectiveMatchedTopic.id === matchedExisting.topicId) {
+          // Upsert sırasında subtopicId boş bırakılırsa mevcut alt konu korunur
+          resolvedSubtopicId = matchedExisting.subtopicId;
         } else if (
           requireSubtopic &&
           (canonicalSubtopicCountByTopic.get(effectiveMatchedTopic.id) ?? 0) > 0
@@ -865,15 +949,67 @@ function createValidationRunner(params: ImportValidationParams) {
       }
     }
 
+    const distractorAnalysis: Partial<Record<OptionKey, string>> = {};
+    for (const k of OPTION_KEYS) {
+      const dVal = String(rawRow[`distractor${k}`] ?? '').trim();
+      if (dVal) distractorAnalysis[k] = dVal;
+    }
+
+    let changedFields: string[] | undefined;
+    let isUnchangedUpsert = false;
+    if (mode === 'upsert' && matchedExisting) {
+      changedFields = computeChangedFields(matchedExisting, {
+        subjectId,
+        topicId: resolvedTopicId || matchedExisting.topicId,
+        subtopicId:
+          resolvedSubtopicId !== undefined
+            ? resolvedSubtopicId
+            : (matchedExisting.subtopicId ?? ''),
+        examTags,
+        stem,
+        options,
+        correctOption: correctOpt ?? matchedExisting.correctOption,
+        hint: effectiveHint,
+        solution: effectiveSolution,
+        distractorAnalysis,
+        initialDifficulty,
+        cognitiveLevel,
+        status,
+        svgChart: svgChart || undefined,
+      });
+
+      if (
+        changedFields.length === 0 &&
+        !routedToOther &&
+        !orphanTopic &&
+        !orphanSubtopic &&
+        errors.length === 0
+      ) {
+        isUnchangedUpsert = true;
+        warnings.push(
+          matchedExisting.status === 'retired'
+            ? 'Emekli (retired) soru değişmedi — Atlandı.'
+            : 'Değişiklik yok — Atlandı.',
+        );
+      }
+    }
+
     // 6. DuplicateGuard 3 kademeli indeksli kontrol
     const duplicateInfo =
-      stem !== ''
-        ? duplicateIndex.evaluate({
-            stem,
-            options,
-            ignoreQuestionId: mode === 'upsert' ? assignedId : undefined,
-          })
-        : { type: 'none' as const, similarity: 0 };
+      duplicateUpsertTargetRow !== undefined
+        ? {
+            type: 'exact_in_batch' as const,
+            similarity: 1,
+            matchedQuestionId: duplicateUpsertTargetId,
+            matchedRowNumber: duplicateUpsertTargetRow,
+          }
+        : stem !== ''
+          ? duplicateIndex.evaluate({
+              stem,
+              options,
+              ignoreQuestionId: mode === 'upsert' ? assignedId : undefined,
+            })
+          : { type: 'none' as const, similarity: 0 };
 
     if (duplicateInfo.type === 'retired_match') {
       errors.push(
@@ -898,7 +1034,7 @@ function createValidationRunner(params: ImportValidationParams) {
       );
     }
 
-    // 7. Benzersiz ve hatasız insert satırına sıradaki güvenli ID'yi O(1) ata
+    // 7. Benzersiz ve hatasız satıra ID rezervasyonu & batch içi mükerrer indeksleme
     const isAutoSkipDuplicate =
       duplicateInfo.type === 'exact_content' ||
       duplicateInfo.type === 'exact_in_batch' ||
@@ -919,22 +1055,25 @@ function createValidationRunner(params: ImportValidationParams) {
       });
     } else if (mode === 'upsert' && assignedId) {
       reservedIds.add(assignedId);
+      if (errors.length === 0 && !isAutoSkipDuplicate && stem !== '') {
+        duplicateIndex.addBatchItem({
+          rowNumber,
+          stem,
+          options,
+          assignedId,
+        });
+      }
     }
 
     const severity =
       errors.length > 0 ? 'error' : warnings.length > 0 ? 'warning' : 'valid';
-
-    const distractorAnalysis: Partial<Record<OptionKey, string>> = {};
-    for (const k of OPTION_KEYS) {
-      const dVal = String(rawRow[`distractor${k}`] ?? '').trim();
-      if (dVal) distractorAnalysis[k] = dVal;
-    }
 
     return {
       rowNumber,
       rawId,
       assignedId,
       mode,
+      matchedBy,
       severity,
       errors,
       warnings,
@@ -942,7 +1081,7 @@ function createValidationRunner(params: ImportValidationParams) {
       userDecision:
         duplicateInfo.type === 'high_similarity'
           ? 'pending'
-          : isAutoSkipDuplicate
+          : isAutoSkipDuplicate || isUnchangedUpsert
             ? 'skip'
             : undefined,
       orphanTopic,
@@ -966,12 +1105,12 @@ function createValidationRunner(params: ImportValidationParams) {
         svgChart: svgChart || undefined,
         options,
         correctOption: correctOpt ?? 'A',
-        hint: hint || 'Sorudaki temel iktisadi tanımı ve formül ilişkisini hatırlayın.',
-        solution: solution || 'Doğru seçenek akademik kaynaklara göre belirlenmiştir.',
+        hint: effectiveHint,
+        solution: effectiveSolution,
         distractorAnalysis,
         initialDifficulty,
         cognitiveLevel,
-        createdAt: now,
+        createdAt: matchedExisting ? matchedExisting.createdAt : now,
         updatedAt: now,
       },
     };
@@ -1125,6 +1264,7 @@ export async function validateImportRowsAsync(
 
 function computeChangedFields(existing: Question, incoming: Partial<Question>): string[] {
   const changed: string[] = [];
+  if (incoming.subjectId && incoming.subjectId !== existing.subjectId) changed.push('Ders');
   if (incoming.stem && incoming.stem !== existing.stem) changed.push('Soru Kökü');
   if (incoming.topicId && incoming.topicId !== existing.topicId) changed.push('Ünite');
   if (
@@ -1143,8 +1283,15 @@ function computeChangedFields(existing: Question, incoming: Partial<Question>): 
     changed.push('Bilişsel Düzey');
   }
   if (incoming.status && incoming.status !== existing.status) changed.push('Durum');
-  if (incoming.solution && incoming.solution !== existing.solution) changed.push('Çözüm');
-  if (incoming.hint && incoming.hint !== existing.hint) changed.push('İpucu');
+  if (incoming.solution !== undefined && incoming.solution !== existing.solution) {
+    changed.push('Çözüm');
+  }
+  if (incoming.hint !== undefined && incoming.hint !== existing.hint) {
+    changed.push('İpucu');
+  }
+  if (incoming.svgChart && incoming.svgChart !== (existing.svgChart ?? '')) {
+    changed.push('SVG Grafik');
+  }
   if (
     incoming.examTags &&
     incoming.examTags.slice().sort().join(',') !== existing.examTags.slice().sort().join(',')
@@ -1155,6 +1302,14 @@ function computeChangedFields(existing: Question, incoming: Partial<Question>): 
     for (const k of OPTION_KEYS) {
       if (incoming.options[k] !== existing.options[k]) {
         changed.push(`Şık ${k}`);
+      }
+    }
+  }
+  if (incoming.distractorAnalysis) {
+    for (const k of OPTION_KEYS) {
+      const nextDist = incoming.distractorAnalysis[k];
+      if (nextDist && nextDist !== (existing.distractorAnalysis?.[k] ?? '')) {
+        changed.push(`Çeldirici ${k}`);
       }
     }
   }

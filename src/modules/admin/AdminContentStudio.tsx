@@ -665,12 +665,12 @@ export const AdminContentStudio: React.FC<AdminContentStudioProps> = ({
     appendAuditLog(
       'JSON_VERITABANI_GUNCELLE',
       fileName,
-      `Kaynak=${sourceLabel}, Mod=${jsonImportMode}, MüfredatBaskın=${preserveTaxonomyFromJson}, Toplam=${pkg.questions.length} soru (+${pkg.newQuestionsCount} yeni, ${pkg.updatedQuestionsCount} güncel, Diğer=${mismatchCount}).`,
+      `Kaynak=${sourceLabel}, Mod=${jsonImportMode}, MüfredatBaskın=${preserveTaxonomyFromJson}, Toplam=${pkg.questions.length} soru (Yeni eklenen: ${pkg.newQuestionsCount}, Güncellenen: ${pkg.updatedQuestionsCount}, Atlanan / Mükerrer: ${pkg.skippedQuestionsCount}, Diğer=${mismatchCount}).`,
     );
     notify(
       mismatchCount > 0
-        ? `JSON uygulandı (+${pkg.newQuestionsCount} yeni, ${pkg.updatedQuestionsCount} güncel). Müfredata uymayan ${mismatchCount} soru "Diğer" başlığına aktarıldı.`
-        : `JSON veritabanı (${fileName}) uygulandı: ${pkg.newQuestionsCount} yeni, ${pkg.updatedQuestionsCount} soru güncellendi. Müfredat ve ProgressStore korundu.`,
+        ? `JSON uygulandı — Yeni eklenen: ${pkg.newQuestionsCount}, Güncellenen: ${pkg.updatedQuestionsCount}, Atlanan / Mükerrer: ${pkg.skippedQuestionsCount}. Müfredata uymayan ${mismatchCount} soru "Diğer" başlığına aktarıldı.`
+        : `JSON veritabanı (${fileName}) uygulandı — Yeni eklenen: ${pkg.newQuestionsCount}, Güncellenen: ${pkg.updatedQuestionsCount}, Atlanan / Mükerrer: ${pkg.skippedQuestionsCount}. Müfredat ve ProgressStore korundu.`,
       mismatchCount > 0 ? 'warning' : 'success',
     );
     void publishContentToCloud(nextContent, {
@@ -2109,7 +2109,7 @@ export const AdminContentStudio: React.FC<AdminContentStudioProps> = ({
                 </div>
               </div>
               <div>
-                <div style={{ color: 'var(--text-muted)' }}>Yeni Eklenecek</div>
+                <div style={{ color: 'var(--text-muted)' }}>Yeni eklenen</div>
                 <div
                   className="text-sm font-bold font-mono-num"
                   style={{ color: 'var(--status-success-text)' }}
@@ -2118,12 +2118,21 @@ export const AdminContentStudio: React.FC<AdminContentStudioProps> = ({
                 </div>
               </div>
               <div>
-                <div style={{ color: 'var(--text-muted)' }}>Güncellenecek</div>
+                <div style={{ color: 'var(--text-muted)' }}>Güncellenen</div>
                 <div
                   className="text-sm font-bold font-mono-num"
                   style={{ color: 'var(--accent-primary)' }}
                 >
                   {pendingJsonDb.pkg.updatedQuestionsCount}
+                </div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--text-muted)' }}>Atlanan / Mükerrer</div>
+                <div
+                  className="text-sm font-bold font-mono-num"
+                  style={{ color: 'var(--status-warn-text)' }}
+                >
+                  {pendingJsonDb.pkg.skippedQuestionsCount}
                 </div>
               </div>
               {pendingJsonDb.pkg.topics && (

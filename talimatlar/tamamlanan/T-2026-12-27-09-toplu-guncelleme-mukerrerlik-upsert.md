@@ -2,7 +2,7 @@
 id: T-2026-12-27-09
 proje: soru-bankasi
 hedef: antigravity
-durum: bekliyor
+durum: bitti
 oncelik: yuksek
 kaynak_yolu: "projelerim/soru-bankasi"
 cikti_yolu: "projelerim/soru-bankasi (ilgili toplu içe aktarım / mükerrerlik kontrol modülü)"
@@ -31,3 +31,14 @@ Akıllı Soru Bankası uygulamasında toplu soru güncelleme (Excel `.xlsx` / JS
 - Değişiklikten sonra ilgili test/build doğrulamasını yap; mevcut Firestore kullanıcı verilerini veya ilerlemelerini sıfırlayacak hiçbir işlem yapma.
 - Belirsiz veya kritik bir mimari engel çıkarsa dur, not ekle ve `durum: onay_bekliyor` yap.
 - İş bitince bu kartı `talimatlar/tamamlanan/` (veya `02_Ciktilar_ve_Arsiv/tamamlanan/`) klasörüne taşı ve `durum: bitti` yap.
+
+## Sonuç Özeti
+- **Değişen Dosyalar:**
+  - `src/types/index.ts`: `ImportValidatedRow` arayüzüne `matchedBy?: 'id' | 'content'` alanı eklendi.
+  - `src/core/xlsxImporter.ts`: `upsertMode` açıkken `id` doluysa `id`, `id` boşsa normalize edilmiş `stem` + şık parmak izi (`computeContentFingerprint`) üzerinden mevcut soruyu eşleştirme; mevcut `id`, `createdAt` ve boş bırakılan alanları koruma; `active` -> `retired` geçişine ve değişmeyen emekli satırların atlanmasına izin verirken emekli soruların çekirdek içeriğinin/statüsünün bozulmasını engelleme; `computeChangedFields` kapsamını `subjectId`, `svgChart` ve `distractorA–E` ile genişletme.
+  - `src/modules/admin/AdminExcelImportPanel.tsx`: Varsayılan kapalı **"Mevcut soruları güncelle (Upsert)"** seçeneği etiketi netleştirildi; içe aktarım öncesi ve sonrası özetlere `Yeni eklenen`, `Güncellenen`, `Atlanan / Mükerrer` sayıları eklendi; JSON satır normalizasyonunda eksik alanların mevcut soruyu ezmemesi sağlandı.
+  - `src/core/jsonDatabase.ts` & `src/modules/admin/AdminContentStudio.tsx`: JSON içe aktarımda `id` boşsa normalize `stem` + şık ile eşleştirme, paket içi mükerrer/emekli atlama koruması ve `Atlanan / Mükerrer` özet sayacı eklendi.
+  - `talimatlar/gelen/T-2026-12-27-09-toplu-guncelleme-mukerrerlik-upsert.md` -> `talimatlar/tamamlanan/T-2026-12-27-09-toplu-guncelleme-mukerrerlik-upsert.md` taşındı.
+- **Doğrulama:**
+  - `bun test` ile 5 test senaryosu (56 assertion) çalıştırıldı ve tümü geçti (varsayılan mükerrer koruması, `id` ve boş-`id` `stem`+şık upsert, `active`->`retired` güncellemesi, değişmeyen satır atlama, `healthCheck` #7/#9 ve tüm non-DOM `runSystemHealthChecks` kontrolleri, JSON upsert).
+  - `bun build --external '*'` ile değiştirilen 4 modül (`xlsxImporter.ts`, `jsonDatabase.ts`, `AdminExcelImportPanel.tsx`, `AdminContentStudio.tsx`) hatasız derlendi. (Not: Çevrimdışı ortamda `node_modules` bulunmadığından `tsc --noEmit` / `vite build` çalıştırılamadı; sözdizimi ve modül derlemesi `bun build` ile doğrulandı.)

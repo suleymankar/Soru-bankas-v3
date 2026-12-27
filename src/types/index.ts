@@ -420,6 +420,7 @@ export interface ImportValidatedRow {
   rawId: string;
   assignedId: string;
   mode: 'insert' | 'upsert';
+  matchedBy?: 'id' | 'content';
   isSubtopicMappingOnly?: boolean;
   severity: ImportRowSeverity;
   errors: string[];

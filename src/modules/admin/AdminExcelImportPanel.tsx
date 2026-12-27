@@ -102,6 +102,14 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const [checkProgress, setCheckProgress] = useState<ImportValidationProgress | null>(null);
   const [lastCheckDurationMs, setLastCheckDurationMs] = useState<number | null>(null);
+  const [lastImportSummary, setLastImportSummary] = useState<{
+    batchId: string;
+    insertedCount: number;
+    updatedCount: number;
+    skippedCount: number;
+    savedToOtherCount: number;
+    completedAt: string;
+  } | null>(null);
   const [activeOpStartMs, setActiveOpStartMs] = useState<number | null>(null);
   const [elapsedMs, setElapsedMs] = useState<number>(0);
 
@@ -174,6 +182,7 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
     setPreviewFilter('all');
     setPreviewPage(1);
     setLastCheckDurationMs(null);
+    setLastImportSummary(null);
   };
 
   const handleCancelCheck = () => {
@@ -334,12 +343,14 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
       const dist = (item.distractorAnalysis as Record<string, unknown> | undefined) ?? {};
       return {
         id: String(item.id ?? ''),
-        subjectId: String(item.subjectId ?? 'mikro'),
+        subjectId: item.subjectId != null ? String(item.subjectId) : '',
         topicId: String(item.topicId ?? ''),
         subtopicId: String(item.subtopicId ?? ''),
         examTags: Array.isArray(item.examTags)
           ? item.examTags.join(', ')
-          : String(item.examTags ?? 'kpss-a'),
+          : item.examTags != null
+            ? String(item.examTags)
+            : '',
         stem: String(item.stem ?? ''),
         optionA: String(opts.A ?? item.optionA ?? ''),
         optionB: String(opts.B ?? item.optionB ?? ''),
@@ -347,12 +358,12 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
         optionD: String(opts.D ?? item.optionD ?? ''),
         optionE: String(opts.E ?? item.optionE ?? ''),
         correctOption: String(item.correctOption ?? ''),
-        initialDifficulty: String(item.initialDifficulty ?? 'medium'),
-        cognitiveLevel: String(item.cognitiveLevel ?? 'comprehension'),
+        initialDifficulty: item.initialDifficulty != null ? String(item.initialDifficulty) : '',
+        cognitiveLevel: item.cognitiveLevel != null ? String(item.cognitiveLevel) : '',
         hint: String(item.hint ?? ''),
         solution: String(item.solution ?? ''),
         svgChart: String(item.svgChart ?? ''),
-        status: String(item.status ?? 'active'),
+        status: item.status != null ? String(item.status) : '',
         distractorA: String(dist.A ?? ''),
         distractorB: String(dist.B ?? ''),
         distractorC: String(dist.C ?? ''),
@@ -608,6 +619,8 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
   // İçe aktarılabilir satırların özet hesabı (Diğer'e yönlendirilenler sağlam soruları engellemez)
   const summary = useMemo(() => {
     const importable: ImportValidatedRow[] = [];
+    let insertCount = 0;
+    let upsertCount = 0;
     let skipped = 0;
     let pendingSimilarity = 0;
     let errorCount = 0;
@@ -637,10 +650,23 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
       if (r.routedToOther || isOtherTopicId(r.resolvedTopicId || r.question.topicId)) {
         routedToOtherCount++;
       }
+      if (r.mode === 'upsert') {
+        upsertCount++;
+      } else {
+        insertCount++;
+      }
       importable.push(r);
     }
 
-    return { importable, skipped, pendingSimilarity, errorCount, routedToOtherCount };
+    return {
+      importable,
+      insertCount,
+      upsertCount,
+      skipped,
+      pendingSimilarity,
+      errorCount,
+      routedToOtherCount,
+    };
   }, [validatedRows]);
 
   const handleCommitImport = async () => {
@@ -719,7 +745,19 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
         if (row.mode === 'upsert' && idxById.has(row.assignedId)) {
           const existingIdx = idxById.get(row.assignedId)!;
           const existing = nextQuestions[existingIdx];
-          if (existing.status === 'retired') {
+          const optionsEqual =
+            row.question.options &&
+            (['A', 'B', 'C', 'D', 'E'] as OptionKey[]).every(
+              (k) => row.question.options![k] === existing.options[k],
+            );
+          if (
+            existing.status === 'retired' &&
+            (row.isSubtopicMappingOnly ||
+              row.question.status !== 'retired' ||
+              row.question.stem !== existing.stem ||
+              row.question.correctOption !== existing.correctOption ||
+              !optionsEqual)
+          ) {
             throw new Error(`Emekli ID (${existing.id}) güncellenemez.`);
           }
 
@@ -820,15 +858,23 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
       appendAuditLog(
         'TOPLU_ICE_AKTAR',
         batchId,
-        `${insertedCount} yeni soru eklendi, ${updatedCount} mevcut soru güncellendi (Diğer'e aktarılan: ${savedToOtherCount}, Atlanan: ${summary.skipped}).`,
+        `Yeni eklenen: ${insertedCount}, Güncellenen: ${updatedCount}, Atlanan / Mükerrer: ${summary.skipped} (Diğer'e aktarılan: ${savedToOtherCount}).`,
       );
       notify(
         savedToOtherCount > 0
-          ? `${insertedCount} yeni, ${updatedCount} güncel soru kaydedildi. Müfredata uymayan ${savedToOtherCount} soru otomatik "Diğer" başlığına aktarıldı.`
-          : `İşlem tamamlandı: ${insertedCount} yeni soru eklendi, ${updatedCount} soru güncellendi. Müfredat ve ProgressStore korundu.`,
+          ? `Yeni eklenen: ${insertedCount}, Güncellenen: ${updatedCount}, Atlanan / Mükerrer: ${summary.skipped}. Müfredata uymayan ${savedToOtherCount} soru otomatik "Diğer" başlığına aktarıldı.`
+          : `İşlem tamamlandı — Yeni eklenen: ${insertedCount}, Güncellenen: ${updatedCount}, Atlanan / Mükerrer: ${summary.skipped}. Müfredat ve ProgressStore korundu.`,
         savedToOtherCount > 0 ? 'warning' : 'success',
       );
       await publishContentToCloud(nextContent);
+      setLastImportSummary({
+        batchId,
+        insertedCount,
+        updatedCount,
+        skippedCount: summary.skipped,
+        savedToOtherCount,
+        completedAt: now,
+      });
       setValidatedRows([]);
       setIsChecked(false);
       setFileBuffer(null);
@@ -967,6 +1013,7 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
         </div>
 
         <label
+          title="Eşleşen soruların ID ve öğrenci ilerlemesi korunarak güncellenir (varsayılan kapalıdır)."
           className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer px-3 py-2 rounded-lg"
           style={{
             backgroundColor: upsertMode ? 'var(--accent-soft)' : 'var(--bg-elevated)',
@@ -979,7 +1026,7 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
             checked={upsertMode}
             onChange={(e) => handleToggleUpsertMode(e.target.checked)}
           />
-          <span>Mevcutları Güncelle (Upsert / Excel Gidiş-Dönüş Modu)</span>
+          <span>Mevcut soruları güncelle (Upsert)</span>
         </label>
       </div>
 
@@ -1314,10 +1361,12 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
                         : !isChecked
                           ? 'Kaynak hazır — yüklemeden önce mutlaka kontrol adımını çalıştırın.'
                           : summary.importable.length > 0
-                            ? `Kontrol tamamlandı${lastCheckDurationMs !== null ? ` (${formatElapsed(lastCheckDurationMs)})` : ''}: ${summary.importable.length} soru yüklenmeye hazır${
+                            ? `Kontrol tamamlandı${lastCheckDurationMs !== null ? ` (${formatElapsed(lastCheckDurationMs)})` : ''}: Yeni eklenen: ${summary.insertCount}, Güncellenecek: ${summary.upsertCount}, Atlanan / Mükerrer: ${summary.skipped}${
                                 summary.errorCount > 0 ? ` (${summary.errorCount} hatalı satır hariç)` : ''
                               }.`
-                            : 'Kontrol tamamlandı ancak yüklenebilir geçerli satır bulunamadı.'}
+                            : `Kontrol tamamlandı — Yeni eklenen: 0, Güncellenecek: 0, Atlanan / Mükerrer: ${summary.skipped}${
+                                summary.errorCount > 0 ? `, Hatalı: ${summary.errorCount}` : ''
+                              }.`}
               </div>
             </div>
 
@@ -1494,6 +1543,36 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
         }}
       />
 
+      {/* İçe Aktarım Sonrası Kısa Özet */}
+      {lastImportSummary && !isChecked && (
+        <div
+          className="rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
+          style={{
+            backgroundColor: 'var(--status-success-bg)',
+            border: '1px solid var(--status-success-border)',
+            color: 'var(--status-success-text)',
+          }}
+        >
+          <div className="space-y-1">
+            <div className="font-semibold flex items-center gap-1.5">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              Toplu İçe Aktarım Özeti ({lastImportSummary.batchId})
+            </div>
+            <div className="flex flex-wrap gap-4 font-mono-num">
+              <span>Yeni eklenen: {lastImportSummary.insertedCount}</span>
+              <span>Güncellenen: {lastImportSummary.updatedCount}</span>
+              <span>Atlanan / Mükerrer: {lastImportSummary.skippedCount}</span>
+              {lastImportSummary.savedToOtherCount > 0 && (
+                <span>Diğer&apos;e aktarılan: {lastImportSummary.savedToOtherCount}</span>
+              )}
+            </div>
+          </div>
+          <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+            Soru kimlikleri (ID) ve öğrenci ilerleme verisi (ProgressStore) korundu.
+          </div>
+        </div>
+      )}
+
       {/* 3. Kontrol Sonucu ve Satır Önizleme Tablosu */}
       {isChecked && validatedRows.length > 0 && (
         <div
@@ -1508,17 +1587,24 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
               </h3>
               <div className="text-xs mt-0.5 flex flex-wrap gap-3 font-mono-num">
                 <span style={{ color: 'var(--status-success-text)' }}>
-                  Yüklenecek: {summary.importable.length}
+                  Yeni eklenen: {summary.insertCount}
                 </span>
+                <span style={{ color: 'var(--accent-primary)' }}>
+                  Güncellenen: {summary.upsertCount}
+                </span>
+                <span style={{ color: 'var(--status-warn-text)' }}>
+                  Atlanan / Mükerrer: {summary.skipped}
+                </span>
+                {summary.pendingSimilarity > 0 && (
+                  <span style={{ color: 'var(--status-warn-text)' }}>
+                    Karar Bekleyen (%85+): {summary.pendingSimilarity}
+                  </span>
+                )}
                 {summary.routedToOtherCount > 0 && (
                   <span style={{ color: 'var(--status-warn-text)' }} className="font-semibold">
                     Diğer&apos;e Aktarılacak: {summary.routedToOtherCount}
                   </span>
                 )}
-                <span style={{ color: 'var(--status-warn-text)' }}>
-                  Karar Bekleyen (%85+): {summary.pendingSimilarity} · Atlanan Mükerrer:{' '}
-                  {summary.skipped}
-                </span>
                 <span style={{ color: 'var(--status-error-text)' }}>
                   Hatalı: {summary.errorCount}
                 </span>
@@ -1746,7 +1832,9 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
                           {row.isSubtopicMappingOnly
                             ? 'Hızlı Konu Eşleme'
                             : row.mode === 'upsert'
-                              ? `Güncelleme (${row.changedFields?.length ?? 0} alan)`
+                              ? row.matchedBy === 'content'
+                                ? `Güncelleme · Metin/Şık (${row.changedFields?.length ?? 0} alan)`
+                                : `Güncelleme (${row.changedFields?.length ?? 0} alan)`
                               : 'Yeni Kayıt'}
                         </div>
                       </td>
@@ -1899,7 +1987,11 @@ export const AdminExcelImportPanel: React.FC<AdminExcelImportPanelProps> = ({
                         )}
 
                         {isSkipped && row.duplicateInfo.type !== 'high_similarity' && (
-                          <span style={{ color: 'var(--text-muted)' }}>Mükerrer — Atlandı</span>
+                          <span style={{ color: 'var(--text-muted)' }}>
+                            {row.duplicateInfo.type === 'none'
+                              ? 'Değişiklik Yok — Atlandı'
+                              : 'Mükerrer — Atlandı'}
+                          </span>
                         )}
                       </td>
                     </tr>

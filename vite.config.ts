@@ -1,13 +1,63 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import { execSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+function readAppVersion(rootDir: string): string {
+  try {
+    const pkgPath = path.resolve(rootDir, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+    const raw = typeof pkg.version === 'string' ? pkg.version.trim() : '';
+    if (raw && raw !== '0.0.0') {
+      return raw;
+    }
+  } catch {
+    // package.json okunamazsa varsayılan sürüme düş
+  }
+  return '1.0.0';
+}
+
+function readGitCommit(rootDir: string): string {
+  try {
+    const hash = execSync('git rev-parse --short HEAD', {
+      cwd: rootDir,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    })
+      .toString()
+      .trim();
+    if (/^[0-9a-f]{4,12}$/i.test(hash)) {
+      return hash;
+    }
+  } catch {
+    // Git erişilemiyorsa CI ortam değişkenine düş
+  }
+
+  const envSha =
+    process.env.GITHUB_SHA ||
+    process.env.CF_PAGES_COMMIT_SHA ||
+    process.env.VERCEL_GIT_COMMIT_SHA ||
+    '';
+  const shortEnvSha = envSha.trim().slice(0, 7);
+  return /^[0-9a-f]{4,12}$/i.test(shortEnvSha) ? shortEnvSha : '';
+}
+
 export default defineConfig(() => {
+  const rootDir = import.meta.dirname;
+  const appVersion = readAppVersion(rootDir);
+  const gitCommit = readGitCommit(rootDir);
+  const buildTime = new Date().toISOString();
+
   return {
     base: process.env.VITE_BASE_PATH || '/',
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+      __BUILD_TIME__: JSON.stringify(buildTime),
+      __GIT_COMMIT__: JSON.stringify(gitCommit),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -52,6 +102,9 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          cleanupOutdatedCaches: true,
+          clientsClaim: true,
+          skipWaiting: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           runtimeCaching: [

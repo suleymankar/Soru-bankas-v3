@@ -2,7 +2,7 @@
 id: T-2026-12-28-01
 proje: soru-bankasi
 hedef: antigravity
-durum: bekliyor
+durum: bitti
 oncelik: normal
 kaynak_yolu: "projelerim/soru-bankasi"
 cikti_yolu: "projelerim/soru-bankasi (uygulama alt bilgi / footer bileşeni + build yapılandırması)"
@@ -43,3 +43,18 @@ Akıllı Soru Bankası sitesinde yapılan herhangi bir güncellemenin canlı sit
 - Değişiklikten sonra `build` kontrolü yap ve alt bilginin hata vermeden derlendiğini doğrula.
 - **Push/Yetki Engeli Durumu:** Eğer `git push origin main` HTTP 403 veya yetki hatası verirse, önce yeni bir dal (branch) açıp oraya göndermeyi dene; o da reddedilirse commit bilgisini ve değişen dosyaların tam halini raporla, kartı `durum: onay_bekliyor` olarak bırak.
 - İş bitince ve değişiklik GitHub'a başarıyla ulaştığında bu kartı `talimatlar/tamamlanan/` (veya `02_Ciktilar_ve_Arsiv/tamamlanan/`) klasörüne taşı, `durum: bitti` yap ve altına kısa **Sonuç Özeti** ekle.
+
+## Sonuç Özeti
+- **Değişen ve Eklenen Dosyalar:**
+  - `package.json`: Başlangıç uygulama sürümü `"1.0.0"` olarak ayarlandı.
+  - `vite.config.ts`: Derleme anında `package.json` sürümü (`__APP_VERSION__`), kısa Git commit hash'i veya CI SHA (`__GIT_COMMIT__`) ve ISO derleme zamanı (`__BUILD_TIME__`) otomatik olarak `define` ile gömüldü; Workbox yapılandırmasına `cleanupOutdatedCaches: true`, `clientsClaim: true`, `skipWaiting: true` eklendi.
+  - `src/vite-env.d.ts`: Vite derleme sabitleri için TypeScript bildirimleri eklendi.
+  - `src/core/buildInfo.ts`: Derleme bilgilerini okuyan, `Europe/Istanbul` (UTC+3) saat diliminde `GG.AA.YYYY SS:DD` biçimlendirmesi yapan ve commit yoksa parantezli kısmı atlayan `getBuildInfo`, `formatIstanbulDateTime`, `formatBuildLabel` yardımcıları eklendi.
+  - `src/components/AppFooter.tsx`: Tüm ekranlarda görünür, anlamsal tema değişkenlerini (`--border-subtle`, `--text-muted`) kullanan, mobil alt gezinme çubuğu ve güvenli alanlarla (`safe-area-inset-bottom`) çakışmayan, dar ekranlarda en fazla 2 satıra kırılan sade alt bilgi bileşeni eklendi.
+  - `src/App.tsx`: `AppFooter` bileşeni ana içerik sütununun en altına yerleştirildi.
+  - `src/main.tsx`: Üretim ortamında yeni Service Worker etkinleştiğinde (`controllerchange`) eski önbellekli sekmenin tek seferlik temiz yenilenmesi sağlandı.
+  - `talimatlar/gelen/T-2026-12-28-01-footer-versiyon-ve-tarih.md` -> `talimatlar/tamamlanan/T-2026-12-28-01-footer-versiyon-ve-tarih.md` taşındı.
+- **Doğrulama:**
+  - `bun test` ile 6 birim testi (14 assertion) çalıştırıldı ve tümü geçti (`Europe/Istanbul` UTC+3 dönüşümü, gece yarısı geçişi, commit var/yok biçimlendirmesi, Vite `define` okuma/geri dönüş ve `package.json` / `git rev-parse --short HEAD` kontrolleri).
+  - `bun build src/core/buildInfo.ts src/components/AppFooter.tsx src/App.tsx src/main.tsx vite.config.ts --external '*'` ile değiştirilen ve eklenen tüm modüller hatasız derlendi. (Not: Çevrimdışı ortamda `node_modules` bulunmadığından tam `vite build` / `tsc --noEmit` GitHub Actions deploy hattında çalışacaktır.)
+

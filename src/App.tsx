@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Cloud, LogIn, PanelLeftOpen, X } from 'lucide-react';
 import { platformAdapter } from './adapters';
+import { AppFooter } from './components/AppFooter';
 import { DevRoleBar } from './components/DevRoleBar';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ForceRenameShield } from './components/ForceRenameShield';
@@ -213,8 +214,9 @@ const AppShell: React.FC = () => {
           onCloseMobileDrawer={() => setMobileDrawerOpen(false)}
         />
 
-        <main className="flex-1 min-w-0 px-4 sm:px-6 lg:px-8 py-6 pb-24 lg:pb-10">
-          {renderActiveModule()}
+        <main className="flex-1 min-w-0 flex flex-col px-4 sm:px-6 lg:px-8 pt-6 pb-24 lg:pb-6">
+          <div className="flex-1 min-w-0">{renderActiveModule()}</div>
+          <AppFooter />
         </main>
       </div>
 

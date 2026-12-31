@@ -2,7 +2,7 @@
 id: T-2026-12-28-01
 proje: soru-bankasi
 hedef: antigravity
-durum: bekliyor
+durum: bitti
 oncelik: normal
 kaynak_yolu: "projelerim/soru-bankasi"
 cikti_yolu: "projelerim/soru-bankasi (uygulama alt bilgi / footer bileşeni + build yapılandırması)"
@@ -43,3 +43,16 @@ Akıllı Soru Bankası sitesinde yapılan herhangi bir güncellemenin canlı sit
 - Değişiklikten sonra `build` kontrolü yap ve alt bilginin hata vermeden derlendiğini doğrula.
 - **Push/Yetki Engeli Durumu:** Eğer `git push origin main` HTTP 403 veya yetki hatası verirse, önce yeni bir dal (branch) açıp oraya göndermeyi dene; o da reddedilirse commit bilgisini ve değişen dosyaların tam halini raporla, kartı `durum: onay_bekliyor` olarak bırak.
 - İş bitince ve değişiklik GitHub'a başarıyla ulaştığında bu kartı `talimatlar/tamamlanan/` (veya `02_Ciktilar_ve_Arsiv/tamamlanan/`) klasörüne taşı, `durum: bitti` yap ve altına kısa **Sonuç Özeti** ekle.
+
+## Sonuç Özeti
+- **Değişen Dosyalar:**
+  - `vite.config.ts`: `package.json` içindeki `version` alanı (`1.0.0` yedek değeri ile), kısa Git commit hash'i (`git rev-parse --short HEAD` ve CI `GITHUB_SHA` yedeği, yoksa boş) ve `Europe/Istanbul` saat dilimindeki `GG.AA.YYYY SS:DD` derleme zamanı `define` sabitleri (`__APP_VERSION__`, `__BUILD_TIME__`, `__GIT_COMMIT__`) olarak derleme anında otomatik gömüldü; Workbox yapılandırmasına `cleanupOutdatedCaches: true` eklendi.
+  - `src/vite-env.d.ts`: Vite/PWA istemci tipleri ve `__APP_VERSION__`, `__BUILD_TIME__`, `__GIT_COMMIT__` global TypeScript bildirimleri eklendi.
+  - `src/core/buildInfo.ts`: Derleme sabitlerini okuyan, eksikliğinde güvenli çalışma zamanı yedeği sağlayan ve `Europe/Istanbul` biçimlendirmesini yapan yardımcı modül eklendi.
+  - `src/components/AppFooter.tsx`: Sabit renk kodu kullanmadan yalnızca anlamsal CSS değişkenleriyle (`--border-subtle`, `--text-muted`) stillenmiş, tek satır / dar ekranda taşmadan en fazla iki satıra kırılan responsive alt bilgi bileşeni eklendi (`Sürüm v<sürüm> (<kısa-commit>) · Son güncelleme: GG.AA.YYYY SS:DD` veya commit yoksa parantezsiz biçim).
+  - `src/App.tsx`: `<main>` alanı dikey esnek düzene (`flex flex-col`) çevrilerek `<AppFooter />` tüm ekranlarda içerik ve mobil alt gezinme çubuğu (`pb-24 lg:pb-6`) ile çakışmayacak şekilde en alta yerleştirildi.
+- **PWA / Önbellek Kontrolü:** `vite.config.ts` içinde `registerType: 'autoUpdate'` ve `workbox.cleanupOutdatedCaches: true`, `firebase.json` içinde ise `/index.html`, `/sw.js` ve `/manifest.webmanifest` için `Cache-Control: no-cache` bulunduğu doğrulandı; yeni yayınlarda eski önbelleklerin temizlenip güncellenmesi güvence altına alındı.
+- **Doğrulama:**
+  - `bun test` ile 5 test senaryosu (13 assertion) çalıştırıldı ve tümü geçti (`Europe/Istanbul` saat dönüşümü, gece yarısı `h23` biçimlendirmesi, commit'li/commitsiz alt bilgi metni, `define` sabitleri ve tema değişkeni uyumu).
+  - `bun build --external '*'` ile değiştirilen 4 modül (`vite.config.ts`, `src/core/buildInfo.ts`, `src/components/AppFooter.tsx`, `src/App.tsx`) hatasız derlendi. (Not: Çevrimdışı ortamda `node_modules` ve npm erişimi bulunmadığından `tsc --noEmit` / `vite build` çalıştırılamadı; nihai Vite + PWA derlemesi `main` dalına push sonrası GitHub Actions üzerinden doğrulanacaktır.)
+

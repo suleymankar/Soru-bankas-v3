@@ -1,13 +1,65 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import { execSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
-import {VitePWA} from 'vite-plugin-pwa';
+import { defineConfig } from 'vite';
+import { VitePWA } from 'vite-plugin-pwa';
+
+function readAppVersion(): string {
+  try {
+    const pkgPath = path.resolve(import.meta.dirname, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+    const version = typeof pkg.version === 'string' ? pkg.version.trim() : '';
+    return version && version !== '0.0.0' ? version : '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+}
+
+function readGitCommit(): string {
+  try {
+    const sha = execSync('git rev-parse --short HEAD', {
+      cwd: import.meta.dirname,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+      .toString()
+      .trim();
+    if (sha) return sha;
+  } catch {
+    // Git ikili dosyası veya .git klasörü yoksa ortam değişkenine düş
+  }
+  const envSha = (process.env.GITHUB_SHA || process.env.COMMIT_SHA || '').trim();
+  return envSha ? envSha.slice(0, 7) : '';
+}
+
+function formatIstanbulBuildTime(date: Date): string {
+  const parts = new Intl.DateTimeFormat('tr-TR', {
+    timeZone: 'Europe/Istanbul',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const part = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((p) => p.type === type)?.value ?? '';
+  return `${part('day')}.${part('month')}.${part('year')} ${part('hour')}:${part('minute')}`;
+}
 
 export default defineConfig(() => {
+  const appVersion = readAppVersion();
+  const gitCommit = readGitCommit();
+  const buildTime = formatIstanbulBuildTime(new Date());
+
   return {
     base: process.env.VITE_BASE_PATH || '/',
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+      __GIT_COMMIT__: JSON.stringify(gitCommit),
+      __BUILD_TIME__: JSON.stringify(buildTime),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -52,6 +104,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           runtimeCaching: [

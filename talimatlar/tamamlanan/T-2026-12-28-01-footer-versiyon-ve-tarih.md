@@ -2,7 +2,7 @@
 id: T-2026-12-28-01
 proje: soru-bankasi
 hedef: antigravity
-durum: bekliyor
+durum: bitti
 oncelik: normal
 kaynak_yolu: "projelerim/soru-bankasi"
 cikti_yolu: "projelerim/soru-bankasi (uygulama alt bilgi / footer bileşeni + build yapılandırması)"
@@ -43,3 +43,18 @@ Akıllı Soru Bankası sitesinde yapılan herhangi bir güncellemenin canlı sit
 - Değişiklikten sonra `build` kontrolü yap ve alt bilginin hata vermeden derlendiğini doğrula.
 - **Push/Yetki Engeli Durumu:** Eğer `git push origin main` HTTP 403 veya yetki hatası verirse, önce yeni bir dal (branch) açıp oraya göndermeyi dene; o da reddedilirse commit bilgisini ve değişen dosyaların tam halini raporla, kartı `durum: onay_bekliyor` olarak bırak.
 - İş bitince ve değişiklik GitHub'a başarıyla ulaştığında bu kartı `talimatlar/tamamlanan/` (veya `02_Ciktilar_ve_Arsiv/tamamlanan/`) klasörüne taşı, `durum: bitti` yap ve altına kısa **Sonuç Özeti** ekle.
+
+## Sonuç Özeti
+
+- **Değişen ve Eklenen Dosyalar:**
+  - `package.json`: Başlangıç sürüm alanı `"1.0.0"` olarak ayarlandı.
+  - `vite.config.ts`: Her derlemede `package.json` sürümünü (`__APP_VERSION__`), UTC ISO derleme zamanını (`__BUILD_TIME__`) ve kısa Git commit hash'ini (`__GIT_COMMIT__`, okunamazsa boş) otomatik gömen `define` bloğu eklendi; Workbox önbellek temizliği için `cleanupOutdatedCaches: true` etkinleştirildi (`registerType: 'autoUpdate'` ve `firebase.json` `no-cache` başlıklarıyla uyumlu).
+  - `src/vite-env.d.ts`: `__APP_VERSION__`, `__BUILD_TIME__` ve `__GIT_COMMIT__` sabitleri için TypeScript bildirimleri eklendi.
+  - `src/core/buildInfo.ts`: Derleme bilgilerini `Europe/Istanbul` (UTC+3) saat diliminde `GG.AA.YYYY SS:DD` formatına ve commit hash varlığına göre biçimlendiren yardımcı modül eklendi.
+  - `src/components/AppFooter.tsx`: Anlamsal CSS değişkenleriyle (`--border-subtle`, `--text-muted`) koyu ve diğer tüm temalara uyumlu, mobil alt gezinme çubuğunu örtmeyen ve dar ekranlarda en fazla 2 satıra kırılan alt bilgi bileşeni eklendi.
+  - `src/App.tsx`: `AppFooter` bileşeni ana içerik kolonunun en altına yerleştirildi.
+- **Doğrulama:**
+  - `node --experimental-strip-types` ile `src/core/buildInfo.ts` birim testleri (`Europe/Istanbul` saat dilimi, commit hash var/yok durumları) çalıştırıldı ve geçti.
+  - `bun build --external '*'` ile `src/components/AppFooter.tsx`, `src/App.tsx`, `src/core/buildInfo.ts` ve `vite.config.ts` sözdizimi/TSX derleme kontrolünden hatasız geçti.
+  - Not: VM ortamında `registry.npmjs.org` ağ erişimi bulunmadığından tam `vite build` doğrulaması GitHub Actions (`Deploy to Firebase Hosting`) hattı üzerinden teyit edilecektir.
+

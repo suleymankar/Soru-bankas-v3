@@ -1,13 +1,50 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import {execSync} from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+function readAppVersion(): string {
+  try {
+    const pkgPath = path.resolve(import.meta.dirname, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {version?: string};
+    const raw = typeof pkg.version === 'string' ? pkg.version.trim().replace(/^v/i, '') : '';
+    return raw || '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+}
+
+function readGitCommit(): string {
+  try {
+    const hash = execSync('git rev-parse --short HEAD', {
+      cwd: import.meta.dirname,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+      .toString()
+      .trim();
+    if (hash) return hash;
+  } catch {
+    // Git ikilisi veya .git klasörü yoksa CI ortam değişkenini dene
+  }
+  const envSha = process.env.GITHUB_SHA || process.env.VITE_GIT_COMMIT || '';
+  return envSha ? envSha.trim().slice(0, 7) : '';
+}
+
 export default defineConfig(() => {
+  const appVersion = readAppVersion();
+  const buildTime = new Date().toISOString();
+  const gitCommit = readGitCommit();
+
   return {
     base: process.env.VITE_BASE_PATH || '/',
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+      __BUILD_TIME__: JSON.stringify(buildTime),
+      __GIT_COMMIT__: JSON.stringify(gitCommit),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -52,6 +89,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           runtimeCaching: [

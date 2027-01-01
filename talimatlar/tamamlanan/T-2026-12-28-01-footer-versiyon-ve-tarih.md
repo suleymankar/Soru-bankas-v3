@@ -2,7 +2,7 @@
 id: T-2026-12-28-01
 proje: soru-bankasi
 hedef: antigravity
-durum: bekliyor
+durum: bitti
 oncelik: normal
 kaynak_yolu: "projelerim/soru-bankasi"
 cikti_yolu: "projelerim/soru-bankasi (uygulama alt bilgi / footer bileşeni + build yapılandırması)"
@@ -43,3 +43,17 @@ Akıllı Soru Bankası sitesinde yapılan herhangi bir güncellemenin canlı sit
 - Değişiklikten sonra `build` kontrolü yap ve alt bilginin hata vermeden derlendiğini doğrula.
 - **Push/Yetki Engeli Durumu:** Eğer `git push origin main` HTTP 403 veya yetki hatası verirse, önce yeni bir dal (branch) açıp oraya göndermeyi dene; o da reddedilirse commit bilgisini ve değişen dosyaların tam halini raporla, kartı `durum: onay_bekliyor` olarak bırak.
 - İş bitince ve değişiklik GitHub'a başarıyla ulaştığında bu kartı `talimatlar/tamamlanan/` (veya `02_Ciktilar_ve_Arsiv/tamamlanan/`) klasörüne taşı, `durum: bitti` yap ve altına kısa **Sonuç Özeti** ekle.
+
+## Sonuç Özeti
+
+- **Değişen ve Eklenen Dosyalar:**
+  - `package.json`: `version` alanı `"1.0.0"` başlangıç değerine güncellendi.
+  - `vite.config.ts`: Derleme anında `package.json` sürümü (`__APP_VERSION__`), kısa Git commit hash'i (`__GIT_COMMIT__`, okunamazsa `GITHUB_SHA`/`VITE_GIT_COMMIT` veya boş string) ve `Europe/Istanbul` saat diliminde `GG.AA.YYYY SS:DD` biçimli derleme zamanı (`__BUILD_TIME__`) Vite `define` ile gömüldü; Workbox yapılandırmasında `cleanupOutdatedCaches: true` etkinleştirildi (`registerType: 'autoUpdate'` ve `firebase.json` `no-cache` başlıkları korundu).
+  - `src/vite-env.d.ts`: `__APP_VERSION__`, `__BUILD_TIME__` ve `__GIT_COMMIT__` global sabitleri TypeScript için tanımlandı.
+  - `src/core/buildInfo.ts`: Derleme bilgisini güvenli okuyan `getBuildInfo()` ve commit bilgisi olmadığında parantezleri atlayan `formatVersionPart()` / `formatFooterBuildLabel()` yardımcıları eklendi.
+  - `src/components/AppFooter.tsx`: Sabit renk kodu kullanmadan (`var(--text-muted)`, `var(--border-subtle)`), `text-xs` boyutunda, dar ekranlarda en fazla 2 satıra kırılan, mobil alt gezinme çubuğunu örtmeyen (`safe-area-inset-bottom` uyumlu) ve sıfır Firestore okuma/yazma yapan alt bilgi bileşeni eklendi.
+  - `src/App.tsx`: `<AppFooter />` ana içerik sütununun en altına yerleştirildi.
+  - `talimatlar/gelen/T-2026-12-28-01-footer-versiyon-ve-tarih.md` -> `talimatlar/tamamlanan/T-2026-12-28-01-footer-versiyon-ve-tarih.md` klasörüne taşındı.
+- **Doğrulama:**
+  - `bun test`: 6 test (13 assertion) geçti (`formatFooterBuildLabel`, commitsiz biçim, global yedek değerler, `package.json` sürümü ve git commit okuma, sabit renk yasağı kontrolü).
+  - `bun build src/core/buildInfo.ts src/components/AppFooter.tsx src/App.tsx vite.config.ts --external '*'`: 4 modül hatasız derlendi. (Not: Çevrimdışı ortamda `node_modules` bulunmadığından `tsc --noEmit` / `vite build` çalıştırılamadı; tam Vite production derlemesi `main` push sonrası GitHub Actions `.github/workflows/firebase-hosting.yml` üzerinde otomatik çalışacaktır.)

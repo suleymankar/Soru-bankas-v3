@@ -1,13 +1,73 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import {execSync} from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+function readAppVersion(rootDir: string): string {
+  try {
+    const pkgRaw = fs.readFileSync(path.resolve(rootDir, 'package.json'), 'utf8');
+    const pkg = JSON.parse(pkgRaw) as {version?: unknown};
+    if (typeof pkg.version === 'string' && pkg.version.trim().length > 0) {
+      return pkg.version.trim();
+    }
+  } catch {
+    // package.json okunamazsa varsayılan sürüme düş
+  }
+  return '1.0.0';
+}
+
+function readGitCommit(rootDir: string): string {
+  try {
+    const commit = execSync('git rev-parse --short HEAD', {
+      cwd: rootDir,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+      .toString()
+      .trim();
+    if (/^[0-9a-f]{4,12}$/i.test(commit)) {
+      return commit;
+    }
+  } catch {
+    // Git ikilisi veya .git klasörü yoksa ortam değişkenini dene
+  }
+  const envSha = (process.env.GITHUB_SHA || process.env.VITE_GIT_COMMIT || '').trim();
+  if (/^[0-9a-f]{7,40}$/i.test(envSha)) {
+    return envSha.slice(0, 7);
+  }
+  return '';
+}
+
+function formatIstanbulBuildTime(date: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('tr-TR', {
+    timeZone: 'Europe/Istanbul',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const pick = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value ?? '';
+  return `${pick('day')}.${pick('month')}.${pick('year')} ${pick('hour')}:${pick('minute')}`;
+}
+
 export default defineConfig(() => {
+  const rootDir = import.meta.dirname;
+  const appVersion = readAppVersion(rootDir);
+  const gitCommit = readGitCommit(rootDir);
+  const buildTime = formatIstanbulBuildTime();
+
   return {
     base: process.env.VITE_BASE_PATH || '/',
+    define: {
+      __APP_VERSION__: JSON.stringify(appVersion),
+      __BUILD_TIME__: JSON.stringify(buildTime),
+      __GIT_COMMIT__: JSON.stringify(gitCommit),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -52,6 +112,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           runtimeCaching: [

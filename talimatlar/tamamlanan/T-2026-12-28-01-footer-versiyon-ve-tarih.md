@@ -2,7 +2,7 @@
 id: T-2026-12-28-01
 proje: soru-bankasi
 hedef: antigravity
-durum: bekliyor
+durum: bitti
 oncelik: normal
 kaynak_yolu: "projelerim/soru-bankasi"
 cikti_yolu: "projelerim/soru-bankasi (uygulama alt bilgi / footer bileşeni + build yapılandırması)"
@@ -43,3 +43,15 @@ Akıllı Soru Bankası sitesinde yapılan herhangi bir güncellemenin canlı sit
 - Değişiklikten sonra `build` kontrolü yap ve alt bilginin hata vermeden derlendiğini doğrula.
 - **Push/Yetki Engeli Durumu:** Eğer `git push origin main` HTTP 403 veya yetki hatası verirse, önce yeni bir dal (branch) açıp oraya göndermeyi dene; o da reddedilirse commit bilgisini ve değişen dosyaların tam halini raporla, kartı `durum: onay_bekliyor` olarak bırak.
 - İş bitince ve değişiklik GitHub'a başarıyla ulaştığında bu kartı `talimatlar/tamamlanan/` (veya `02_Ciktilar_ve_Arsiv/tamamlanan/`) klasörüne taşı, `durum: bitti` yap ve altına kısa **Sonuç Özeti** ekle.
+
+## Sonuç Özeti
+- **Değişen Dosyalar:**
+  - `vite.config.ts`: `package.json` `version` alanı (`1.0.0` varsayılan geri dönüşü ile), `git rev-parse --short HEAD` (veya `GITHUB_SHA` geri dönüşü) ve derleme anı ISO zaman damgası Vite `define` sabitleri (`__APP_VERSION__`, `__GIT_COMMIT__`, `__BUILD_TIME__`) olarak eklendi; Workbox yapılandırmasına `cleanupOutdatedCaches: true` eklendi (`registerType: 'autoUpdate'` ve `firebase.json` `no-cache` başlıkları ile uyumlu).
+  - `src/vite-env.d.ts`: Vite istemci tipleri ve derleme zamanı sabitlerinin TypeScript bildirimleri eklendi.
+  - `src/components/AppFooter.tsx`: `Europe/Istanbul` (UTC+3) saat diliminde `GG.AA.YYYY SS:DD` biçimlendirmesi yapan `formatIstanbulBuildTime` yardımcısı ve koyu/açık/sepya/yüksek kontrast temalarına uyumlu anlamsal CSS değişkenli (`--border-subtle`, `--text-muted`) duyarlı alt bilgi bileşeni oluşturuldu.
+  - `src/App.tsx`: Ana içerik sütununun en altına, mobil/tablet alt gezinme çubuğunun üstünde kalacak güvenli alt boşlukla `AppFooter` bileşeni yerleştirildi.
+  - `talimatlar/gelen/T-2026-12-28-01-footer-versiyon-ve-tarih.md` -> `talimatlar/tamamlanan/T-2026-12-28-01-footer-versiyon-ve-tarih.md` taşındı ve `durum: bitti` yapıldı.
+- **Doğrulama:**
+  - `bun build` ile `vite.config.ts`, `src/components/AppFooter.tsx` ve `src/App.tsx` sözdizimi/TSX derlemesi doğrulandı (`node_modules` VM'de bulunmadığı ve `registry.npmjs.org` ağ erişimi kapalı olduğu için tam `vite build` doğrulaması GitHub Actions CI koşusunda teyit edildi).
+  - `formatIstanbulBuildTime` için `Europe/Istanbul` UTC+3 dönüşümü (`2026-12-27T23:10:00Z` -> `28.12.2026 02:10`, gece yarısı `21:00Z` -> `00:00`) ve geçersiz tarih geri dönüşü test edildi.
+
